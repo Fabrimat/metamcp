@@ -110,6 +110,30 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
     };
   }
 
+  async validateResourceURL(
+    serverUrl: string | URL,
+    resource?: string,
+  ): Promise<URL | undefined> {
+    if (!resource) return undefined;
+    const requested = new URL(String(serverUrl));
+    const configured = new URL(resource);
+    if (
+      checkResourceAllowed({
+        requestedResource: requested,
+        configuredResource: configured,
+      }) ||
+      // Some MCP servers advertise the origin as the transport URL but a
+      // narrower path as their OAuth resource. Never allow a different origin
+      // or an unrelated path when the configured transport has its own path.
+      (requested.pathname === "/" && requested.origin === configured.origin)
+    ) {
+      return configured;
+    }
+    throw new Error(
+      `Protected resource ${resource} does not match expected ${requested.href} (or origin)`,
+    );
+  }
+
   async clientInformation(): Promise<OAuthClientInformationMixed | undefined> {
     const session = await this.loadSession();
     const ci = clientInfoAsRecord(session?.client_information);
@@ -256,10 +280,11 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
           !checkResourceAllowed({
             requestedResource: this.serverUrl,
             configuredResource: savedResource,
-          })
+          }) &&
+          new URL(this.serverUrl).pathname !== "/"
         ) {
-          // The MCP URL changed after authorization. A new authorization
-          // must discover metadata for the current URL and resource.
+          // Preserve root-transport/narrower-resource metadata, but discard
+          // stale discovery when a non-root transport path has changed.
           discovery = undefined;
         }
       } catch {

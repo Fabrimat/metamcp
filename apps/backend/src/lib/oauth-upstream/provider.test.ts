@@ -4,6 +4,8 @@ import {
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { resolveOAuthTokenContext } from "./token-exchange";
+
 vi.mock("../../db/repositories", () => ({
   oauthSessionsRepository: {
     findByMcpServerAndUser: vi.fn(),
@@ -332,7 +334,7 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     ).rejects.toThrow(/Protected resource/);
   });
 
-  it("rediscovers OAuth metadata after the MCP URL changes from /mcp to root", async () => {
+  it("keeps Reclaim-style same-origin resource metadata when the MCP URL is root", async () => {
     const { provider, findByMcpServerAndUser } = await load(
       "http://127.0.0.1:3456/callback",
       "https://mcp.example.com",
@@ -348,10 +350,37 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
         },
         resourceMetadata: { resource: "https://mcp.example.com/mcp" },
       },
-      client_information: null,
+      client_information: { client_id: "client" },
     });
 
-    await expect(provider.discoveryState()).resolves.toBeUndefined();
+    await expect(provider.discoveryState()).resolves.toMatchObject({
+      resourceMetadata: { resource: "https://mcp.example.com/mcp" },
+    });
+    await auth(provider, { serverUrl: "https://mcp.example.com" });
+    expect(provider.authorizationUrl?.searchParams.get("resource")).toBe(
+      "https://mcp.example.com/mcp",
+    );
+  });
+
+  it("refreshes a root MCP URL using its saved same-origin /mcp resource", async () => {
+    const { provider } = await load(
+      "http://127.0.0.1:3456/callback",
+      "https://mcp.example.com",
+    );
+    const result = await resolveOAuthTokenContext({
+      serverUrl: "https://mcp.example.com",
+      clientInformation: { client_id: "client" },
+      provider,
+      discoveryState: {
+        authorizationServerUrl: "https://auth.example.com",
+        authorizationServerMetadata: {
+          token_endpoint: "https://auth.example.com/token",
+        },
+        resourceMetadata: { resource: "https://mcp.example.com/mcp" },
+      },
+    });
+    expect(result.tokenEndpoint).toBe("https://auth.example.com/token");
+    expect(result.resource?.href).toBe("https://mcp.example.com/mcp");
   });
 
   it("persists and reloads serializable OAuth discovery state", async () => {
