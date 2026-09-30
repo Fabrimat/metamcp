@@ -40,6 +40,7 @@ import {
   isQuarantinedOAuthClient,
   OAuthClientConfirmationRequiredError,
 } from "./client-registration";
+import { OAuthExecutionError } from "./oauth-errors";
 import { resolveOAuthProviderProfile } from "./provider-profile";
 import { createUpstreamState } from "./state";
 
@@ -107,6 +108,15 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
       discovered,
     });
     const methods = discovered?.token_endpoint_auth_methods_supported ?? [];
+    if (
+      profile.kind === "reclaim" &&
+      methods.length > 0 &&
+      !methods.some((method) =>
+        ["client_secret_basic", "client_secret_post", "none"].includes(method),
+      )
+    ) {
+      throw new OAuthExecutionError("invalid_configuration");
+    }
     const authMethod =
       profile.kind === "reclaim"
         ? methods.includes("client_secret_basic")
@@ -155,6 +165,16 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
     const session = await this.loadSession();
     const ci = clientInfoAsRecord(session?.client_information);
     if (isQuarantinedOAuthClient(ci)) return undefined;
+    const discovery =
+      this.currentDiscovery ??
+      (session?.discovery_state as OAuthDiscoveryState | undefined);
+    if (
+      ci?._metamcp_registration === "url_based" &&
+      discovery?.authorizationServerMetadata
+        ?.client_id_metadata_document_supported === false
+    ) {
+      return undefined;
+    }
     if (!ci || typeof ci.client_id !== "string") {
       const profile = resolveOAuthProviderProfile({
         serverUrl: this.serverUrl,

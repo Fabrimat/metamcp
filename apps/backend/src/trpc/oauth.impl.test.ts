@@ -2210,6 +2210,108 @@ describe("oauthImplementations.startAuthorization", () => {
     });
   });
 
+  it("returns safe invalid_configuration when Reclaim advertises only unsupported DCR auth", async () => {
+    const { oauthImplementations, findServerByUuid, findByMcpServerAndUser } =
+      await loadModule();
+    findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://mcp.reclaim.ai/"),
+    );
+    findByMcpServerAndUser.mockResolvedValue(undefined);
+    const registrationFetch = vi.fn();
+    vi.mocked(fetch).mockImplementation(async (url) => {
+      const value = String(url);
+      if (value.includes("/.well-known/oauth-protected-resource"))
+        return jsonResponse(200, {
+          resource: "https://mcp.reclaim.ai/mcp",
+          authorization_servers: ["https://mcp.reclaim.ai"],
+        });
+      if (value.includes("/.well-known/oauth-authorization-server"))
+        return jsonResponse(200, {
+          issuer: "https://mcp.reclaim.ai",
+          authorization_endpoint: "https://mcp.reclaim.ai/authorize",
+          token_endpoint: "https://mcp.reclaim.ai/token",
+          registration_endpoint: "https://mcp.reclaim.ai/register",
+          response_types_supported: ["code"],
+          token_endpoint_auth_methods_supported: ["private_key_jwt"],
+        });
+      registrationFetch(value);
+      return new Response("unexpected registration", { status: 500 });
+    });
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(result).toMatchObject({
+      success: false,
+      error: "invalid_configuration",
+    });
+    expect(registrationFetch).not.toHaveBeenCalled();
+  });
+
+  it("replaces saved URL-based ElevenLabs client when discovery explicitly refuses CIMD", async () => {
+    const metadataUrl =
+      "https://mimir.ermine-city.ts.net/oauth/client-metadata";
+    process.env.OAUTH_CLIENT_METADATA_URL = metadataUrl;
+    const {
+      oauthImplementations,
+      findServerByUuid,
+      findByMcpServerAndUser,
+      saveDynamicClientInformation,
+    } = await loadModule();
+    findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://api.elevenlabs.io/v1/mcp"),
+    );
+    findByMcpServerAndUser.mockResolvedValue({
+      client_information: {
+        client_id: metadataUrl,
+        _metamcp_registration: "url_based",
+      },
+      discovery_state: {
+        authorizationServerUrl: "https://api.elevenlabs.io",
+        authorizationServerMetadata: {
+          issuer: "https://api.elevenlabs.io",
+          authorization_endpoint: "https://api.elevenlabs.io/oauth/authorize",
+          token_endpoint: "https://api.elevenlabs.io/oauth/token",
+          registration_endpoint: "https://api.elevenlabs.io/register",
+          response_types_supported: ["code"],
+          client_id_metadata_document_supported: false,
+        },
+        resourceMetadata: {
+          resource: "https://api.elevenlabs.io/v1/mcp",
+          authorization_servers: ["https://api.elevenlabs.io"],
+        },
+      },
+    });
+    const registrationFetch = vi.fn(async () =>
+      jsonResponse(201, {
+        client_id: "dcr-client",
+        token_endpoint_auth_method: "none",
+        redirect_uris: [metadataUrl],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }),
+    );
+    vi.mocked(fetch).mockImplementation(async (url) => {
+      if (String(url) === "https://api.elevenlabs.io/register")
+        return registrationFetch();
+      throw new Error(`unexpected fetch in test: ${String(url)}`);
+    });
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(result.success).toBe(true);
+    if (!result.success) throw new Error("unreachable");
+    expect(
+      new URL(result.data.authorization_url).searchParams.get("client_id"),
+    ).toBe("dcr-client");
+    expect(registrationFetch).toHaveBeenCalledOnce();
+    expect(saveDynamicClientInformation.mock.calls[0]?.[2]).toMatchObject({
+      client_id: "dcr-client",
+      _metamcp_registration: "dynamic",
+    });
+  });
+
   it("sanitizes malformed DCR response bodies in API and logs", async () => {
     const { oauthImplementations, findServerByUuid, findByMcpServerAndUser } =
       await loadModule();

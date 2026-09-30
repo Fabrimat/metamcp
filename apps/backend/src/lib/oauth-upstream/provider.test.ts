@@ -99,6 +99,58 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     expect(provider.clientMetadata.token_endpoint_auth_method).toBe("none");
   });
 
+  it("rejects unsupported Reclaim DCR authentication before registration", async () => {
+    const { provider, findByMcpServerAndUser } = await load(
+      "http://127.0.0.1:3456/callback",
+      "https://mcp.reclaim.ai/",
+    );
+    findByMcpServerAndUser.mockResolvedValue({
+      discovery_state: {
+        authorizationServerUrl: "https://mcp.reclaim.ai",
+        authorizationServerMetadata: {
+          issuer: "https://mcp.reclaim.ai",
+          authorization_endpoint: "https://mcp.reclaim.ai/authorize",
+          token_endpoint: "https://mcp.reclaim.ai/token",
+          registration_endpoint: "https://mcp.reclaim.ai/register",
+          response_types_supported: ["code"],
+          token_endpoint_auth_methods_supported: ["private_key_jwt"],
+        },
+      },
+    });
+    await provider.discoveryState();
+    expect(() => provider.clientMetadata).toThrowError(
+      expect.objectContaining({ failureCode: "invalid_configuration" }),
+    );
+  });
+
+  it("does not reuse a matching URL-based client after discovery refuses CIMD", async () => {
+    const metadataUrl = "https://oauth.example/oauth/client-metadata";
+    process.env.OAUTH_CLIENT_METADATA_URL = metadataUrl;
+    const { provider, findByMcpServerAndUser } = await load(
+      null,
+      "https://api.elevenlabs.io/v1/mcp",
+    );
+    findByMcpServerAndUser.mockResolvedValue({
+      client_information: {
+        client_id: metadataUrl,
+        _metamcp_registration: "url_based",
+      },
+      discovery_state: {
+        authorizationServerUrl: "https://api.elevenlabs.io",
+        authorizationServerMetadata: {
+          issuer: "https://api.elevenlabs.io",
+          authorization_endpoint: "https://api.elevenlabs.io/oauth/authorize",
+          token_endpoint: "https://api.elevenlabs.io/oauth/token",
+          registration_endpoint: "https://api.elevenlabs.io/register",
+          response_types_supported: ["code"],
+          client_id_metadata_document_supported: false,
+        },
+      },
+    });
+    await provider.discoveryState();
+    await expect(provider.clientInformation()).resolves.toBeUndefined();
+  });
+
   it("disables CIMD when the server has a redirect override", async () => {
     process.env.OAUTH_CLIENT_METADATA_URL =
       "https://oauth.example/oauth/client-metadata";
@@ -147,8 +199,19 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
         _metamcp_registration: "manual",
         redirect_uris: ["https://manual.example/callback"],
       },
+      discovery_state: {
+        authorizationServerUrl: "https://mcp.example.com",
+        authorizationServerMetadata: {
+          issuer: "https://mcp.example.com",
+          authorization_endpoint: "https://mcp.example.com/authorize",
+          token_endpoint: "https://mcp.example.com/token",
+          response_types_supported: ["code"],
+          client_id_metadata_document_supported: false,
+        },
+      },
     });
 
+    await provider.discoveryState();
     await expect(provider.clientInformation()).resolves.toMatchObject({
       client_id: "manual-client",
       _metamcp_registration: "manual",

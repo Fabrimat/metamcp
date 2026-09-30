@@ -533,6 +533,20 @@ describe("resolveTokenEndpointAuthMethod", () => {
       }),
     ).toBe("client_secret_basic");
   });
+
+  it("rejects unsupported advertised authentication rather than inventing Basic", () => {
+    expect(() =>
+      resolveTokenEndpointAuthMethod({
+        clientInformation: { client_id: "registered" },
+        discovered: {
+          token_endpoint_auth_methods_supported: ["private_key_jwt"],
+        },
+        hasSecret: true,
+      }),
+    ).toThrowError(
+      expect.objectContaining({ failureCode: "invalid_configuration" }),
+    );
+  });
 });
 
 describe("isUpstreamUnauthorizedError", () => {

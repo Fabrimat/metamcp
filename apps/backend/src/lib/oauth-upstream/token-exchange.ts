@@ -495,6 +495,9 @@ export function resolveTokenEndpointAuthMethod(args: {
     if (supported.includes("client_secret_basic")) return "client_secret_basic";
     if (supported.includes("client_secret_post")) return "client_secret_post";
     if (supported.includes("none")) return "none";
+    if (supported.length > 0) {
+      throw new OAuthExecutionError("invalid_configuration");
+    }
     return "client_secret_basic";
   }
   if (supported.length > 0 && !supported.includes("none")) {

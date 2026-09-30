@@ -704,20 +704,27 @@ export const oauthImplementations = {
         error instanceof Error &&
         error.message ===
           "Incompatible auth server: does not support dynamic client registration";
-      const code = registrationUnsupported
-        ? "client_registration_unsupported"
-        : error instanceof OAuthError && allowedCodes.has(error.errorCode)
-          ? error.errorCode
-          : "upstream_error";
+      const invalidConfiguration =
+        error instanceof UpstreamTokenError &&
+        error.failureCode === "invalid_configuration";
+      const code = invalidConfiguration
+        ? "invalid_configuration"
+        : registrationUnsupported
+          ? "client_registration_unsupported"
+          : error instanceof OAuthError && allowedCodes.has(error.errorCode)
+            ? error.errorCode
+            : "upstream_error";
       logger.warn(
         `[oauth] startAuthorization failed — server=${input.mcp_server_uuid} error=${code}`,
       );
       return {
         success: false as const,
         error: code,
-        error_description: registrationUnsupported
-          ? "The upstream OAuth server supports neither URL-based client IDs nor dynamic client registration. Configure a manual OAuth client and retry."
-          : "Upstream OAuth authorization failed. Check the configured client and provider endpoints, then retry.",
+        error_description: invalidConfiguration
+          ? error.message
+          : registrationUnsupported
+            ? "The upstream OAuth server supports neither URL-based client IDs nor dynamic client registration. Configure a manual OAuth client and retry."
+            : "Upstream OAuth authorization failed. Check the configured client and provider endpoints, then retry.",
       };
     }
   },
