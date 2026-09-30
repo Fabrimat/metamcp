@@ -450,7 +450,9 @@ export class McpServerPool {
     // reused when per-client header forwarding is configured.
     if (
       !serverRequiresForwardedHeaders(params) &&
-      recoveryContext?.allowProactiveRefresh !== false
+      recoveryContext?.allowProactiveRefresh !== false &&
+      !this.connectionReservations.get(newClient)?.initialization
+        ?.reactiveRecoveryUsed
     ) {
       this.createIdleSessionAsync(serverUuid, params, namespaceUuid);
     }

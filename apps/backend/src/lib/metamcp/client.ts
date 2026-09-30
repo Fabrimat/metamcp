@@ -38,6 +38,8 @@ export interface ConnectionReservation {
   initialization?: {
     deadlineAt: number;
     invalidateOlder(generation: number): Promise<void>;
+    /** Published before returning the initialized client to its pool owner. */
+    reactiveRecoveryUsed?: boolean;
   };
 }
 
@@ -367,7 +369,7 @@ export const connectMetaMcpClient = async (
     return initialize();
   }
   let first = true;
-  return executeWithOAuthRecovery({
+  const connected = await executeWithOAuthRecovery({
     params: serverParams,
     context,
     retryOnTransportLoss: true,
@@ -378,4 +380,8 @@ export const connectMetaMcpClient = async (
       return initialize();
     },
   });
+  if (reservation?.initialization)
+    reservation.initialization.reactiveRecoveryUsed =
+      context.allowProactiveRefresh === false;
+  return connected;
 };

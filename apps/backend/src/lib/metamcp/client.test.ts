@@ -90,7 +90,10 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => {
   return { Client };
 });
 
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
 import { type ConnectedClient, connectMetaMcpClient } from "./client";
@@ -241,93 +244,128 @@ describe("canonical HTTP client preparation", () => {
 });
 
 describe("initialization shares the operation recovery budget", () => {
-  it("does not let post-refresh prewarming rotate or close the retry's short-lived credential", async () => {
-    const { CredentialManager } = await vi.importActual<
-      typeof import("../oauth-upstream/credential-manager")
-    >("../oauth-upstream/credential-manager");
-    let canonical: OAuthCredentialSnapshot = {
-      uuid: "credential-a",
-      mcp_server_uuid: "server-1",
-      user_id: "user-a",
-      authorization_state: "AUTHORIZED",
-      token_generation: 4,
-      auth_surface_revision: 1,
-      authorization_epoch: "epoch",
-      provider_subject: null,
-      tokens: {
-        access_token: "TOKEN_4",
-        refresh_token: "RT",
-        token_type: "Bearer",
-        expires_at: Date.now() + 120_000,
-      },
-      tokens_issued_at: new Date(),
-      client_information: { client_id: "client" },
-      code_verifier: null,
-      expected_state: null,
-      discovery_state: null,
-      created_at: new Date(),
-      updated_at: new Date(),
-    };
-    refresh.mockImplementation(async () => {
-      canonical = {
-        ...canonical,
-        token_generation: canonical.token_generation + 1,
+  it.each(["operation", "initialize", "normal"] as const)(
+    "preserves the current credential and normal prewarm through %s acquisition",
+    async (entry) => {
+      const { CredentialManager } = await vi.importActual<
+        typeof import("../oauth-upstream/credential-manager")
+      >("../oauth-upstream/credential-manager");
+      let canonical: OAuthCredentialSnapshot = {
+        uuid: "credential-a",
+        mcp_server_uuid: "server-1",
+        user_id: "user-a",
+        authorization_state: "AUTHORIZED",
+        token_generation: 4,
+        auth_surface_revision: 1,
+        authorization_epoch: "epoch",
+        provider_subject: null,
         tokens: {
-          access_token: "ROTATED",
+          access_token: "TOKEN_4",
           refresh_token: "RT",
           token_type: "Bearer",
-          expires_at: Date.now() + 10_000,
+          expires_at: Date.now() + 120_000,
         },
+        tokens_issued_at: new Date(),
+        client_information: { client_id: "client" },
+        code_verifier: null,
+        expected_state: null,
+        discovery_state: null,
+        created_at: new Date(),
+        updated_at: new Date(),
       };
-      return { kind: "refreshed", credential: canonical };
-    });
-    const manager = new CredentialManager({
-      repository: {
-        findCredential: vi.fn().mockImplementation(async () => canonical),
-      },
-      refreshCoordinator: { refresh },
-    });
-    prepare.mockImplementation(manager.prepare.bind(manager));
-    clientConnect.mockResolvedValue(undefined);
-    const params = makeServer({ oauth_user_id: "user-a" });
-    const pool = makePool();
-    const state = pool as unknown as { creatingIdleSessions: Set<string> };
-    const attempt = vi
-      .fn()
-      .mockImplementationOnce(async () => {
-        await vi.waitFor(() => expect(state.creatingIdleSessions.size).toBe(0));
-        throw Object.assign(new Error(""), { status: 401 });
-      })
-      .mockImplementationOnce(async (client: ConnectedClient) => {
-        const cleanup = vi.spyOn(client, "cleanup");
-        await vi.waitFor(() => expect(state.creatingIdleSessions.size).toBe(0));
-        expect(canonical.token_generation).toBe(5);
-        expect(client.tokenGeneration).toBe(canonical.token_generation);
-        expect(cleanup).not.toHaveBeenCalled();
-        return { ok: true };
-      });
-    try {
-      await expect(
-        executeMcpOperation(
-          {
-            operation: "tools/list",
-            sessionId: "refresh-prewarm",
-            serverUuid: params.uuid,
-            params,
-            deadlineAt: Date.now() + 5000,
-            retryOnTransportLoss: true,
-            attempt,
+      refresh.mockImplementation(async () => {
+        canonical = {
+          ...canonical,
+          token_generation: canonical.token_generation + 1,
+          tokens: {
+            access_token: "ROTATED",
+            refresh_token: "RT",
+            token_type: "Bearer",
+            expires_at: Date.now() + 10_000,
           },
-          { pool },
-        ),
-      ).resolves.toEqual({ ok: true });
-      expect(refresh).toHaveBeenCalledTimes(1);
-      expect(attempt).toHaveBeenCalledTimes(2);
-    } finally {
-      await vi.waitFor(() => expect(state.creatingIdleSessions.size).toBe(0));
-      await pool.cleanupAll();
-    }
-  });
+        };
+        return { kind: "refreshed", credential: canonical };
+      });
+      const manager = new CredentialManager({
+        repository: {
+          findCredential: vi.fn().mockImplementation(async () => canonical),
+        },
+        refreshCoordinator: { refresh },
+      });
+      prepare.mockImplementation(manager.prepare.bind(manager));
+      clientConnect.mockResolvedValue(undefined);
+      if (entry === "initialize")
+        clientConnect.mockRejectedValueOnce(new StreamableHTTPError(401, ""));
+      const params = makeServer({ oauth_user_id: "user-a" });
+      const pool = makePool();
+      const state = pool as unknown as { creatingIdleSessions: Set<string> };
+      const attempt = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          await vi.waitFor(() =>
+            expect(state.creatingIdleSessions.size).toBe(0),
+          );
+          throw Object.assign(new Error(""), { status: 401 });
+        })
+        .mockImplementationOnce(async (client: ConnectedClient) => {
+          const cleanup = vi.spyOn(client, "cleanup");
+          await vi.waitFor(() =>
+            expect(state.creatingIdleSessions.size).toBe(0),
+          );
+          expect(canonical.token_generation).toBe(5);
+          expect(client.tokenGeneration).toBe(canonical.token_generation);
+          expect(cleanup).not.toHaveBeenCalled();
+          return { ok: true };
+        });
+      try {
+        if (entry !== "operation") {
+          // Direct pool acquisition: no external recovery context or forwarded headers.
+          const client = await pool.getSession(
+            "raw-acquisition",
+            params.uuid,
+            params,
+          );
+          if (!client) throw new Error("expected a connected client");
+          const cleanup = vi.spyOn(client, "cleanup");
+          await vi.waitFor(() =>
+            expect(state.creatingIdleSessions.size).toBe(0),
+          );
+          expect(refresh).toHaveBeenCalledTimes(entry === "normal" ? 0 : 1);
+          expect(canonical.token_generation).toBe(entry === "normal" ? 4 : 5);
+          expect(client.tokenGeneration).toBe(canonical.token_generation);
+          expect(cleanup).not.toHaveBeenCalled();
+          expect(
+            Object.values(pool.getSessionConnections("raw-acquisition") ?? {}),
+          ).toContain(client);
+          expect(clientConnect).toHaveBeenCalledTimes(2);
+          expect(pool.getPoolStatus()).toMatchObject({
+            active: 1,
+            idle: entry === "normal" ? 1 : 0,
+          });
+          return;
+        }
+        await expect(
+          executeMcpOperation(
+            {
+              operation: "tools/list",
+              sessionId: "refresh-prewarm",
+              serverUuid: params.uuid,
+              params,
+              deadlineAt: Date.now() + 5000,
+              retryOnTransportLoss: true,
+              attempt,
+            },
+            { pool },
+          ),
+        ).resolves.toEqual({ ok: true });
+        expect(refresh).toHaveBeenCalledTimes(1);
+        expect(attempt).toHaveBeenCalledTimes(2);
+      } finally {
+        await vi.waitFor(() => expect(state.creatingIdleSessions.size).toBe(0));
+        await pool.cleanupAll();
+      }
+    },
+  );
 
   it("invalidates older pool owners when initialization itself rotates the credential", async () => {
     const params = makeServer({
