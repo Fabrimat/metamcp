@@ -52,6 +52,13 @@ export interface McpServerPoolStatus {
   maxConnectionsPerServer?: number;
 }
 
+type AcquisitionGate = {
+  mode: "legacy" | "credential-aware";
+  active: number;
+  drained: Promise<void>;
+  release(): void;
+};
+
 export class McpServerPool {
   // Singleton instance
   private static instance: McpServerPool | null = null;
@@ -94,6 +101,7 @@ export class McpServerPool {
     ConnectedClient,
     "legacy" | "credential-aware"
   >();
+  private acquisitionGates = new Map<string, AcquisitionGate>();
 
   // Session cleanup timer
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -279,14 +287,31 @@ export class McpServerPool {
     deadlineAt: number,
     recoveryContext?: OperationRecoveryContext,
     legacy = false,
+    lockHeld = false,
   ): Promise<ConnectedClient | undefined> {
+    const cacheKey = connectionKey(serverUuid, params.oauth_user_id);
+    if (!lockHeld)
+      return this.withConnectionKeyMode(
+        cacheKey,
+        legacy ? "legacy" : "credential-aware",
+        () =>
+          this.getCredentialAwareSession(
+            sessionId,
+            serverUuid,
+            params,
+            namespaceUuid,
+            deadlineAt,
+            recoveryContext,
+            legacy,
+            true,
+          ),
+      );
     if (this.administrativeInvalidations.has(serverUuid)) {
       logger.warn(
         `Server ${serverUuid} is being administratively invalidated; deferring connection acquisition`,
       );
       return undefined;
     }
-    const cacheKey = connectionKey(serverUuid, params.oauth_user_id);
     const prepared =
       legacy || params.type === "STDIO"
         ? { params }
@@ -315,6 +340,7 @@ export class McpServerPool {
           deadlineAt,
           recoveryContext,
           legacy,
+          true,
         );
       }
     }
@@ -415,6 +441,7 @@ export class McpServerPool {
           deadlineAt,
           recoveryContext,
           legacy,
+          true,
         );
       }
       return undefined;
@@ -435,6 +462,7 @@ export class McpServerPool {
         deadlineAt,
         recoveryContext,
         legacy,
+        true,
       );
     }
 
@@ -677,6 +705,40 @@ export class McpServerPool {
         Promise.resolve().then(() => client.cleanup()),
       ),
     );
+  }
+
+  private async withConnectionKeyMode<T>(
+    cacheKey: string,
+    mode: "legacy" | "credential-aware",
+    task: () => Promise<T>,
+  ): Promise<T> {
+    let gate: AcquisitionGate | undefined;
+    while (!gate) {
+      const current = this.acquisitionGates.get(cacheKey);
+      if (!current) {
+        let release!: () => void;
+        const drained = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        gate = { mode, active: 1, drained, release };
+        this.acquisitionGates.set(cacheKey, gate);
+      } else if (current.mode === mode) {
+        current.active += 1;
+        gate = current;
+      } else {
+        await current.drained;
+      }
+    }
+    try {
+      return await task();
+    } finally {
+      gate.active -= 1;
+      if (gate.active === 0) {
+        if (this.acquisitionGates.get(cacheKey) === gate)
+          this.acquisitionGates.delete(cacheKey);
+        gate.release();
+      }
+    }
   }
 
   private detachClient(client: ConnectedClient): void {

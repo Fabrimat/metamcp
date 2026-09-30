@@ -32,6 +32,144 @@ const makePool = () =>
 const key = "server-1\u0000";
 
 describe("real pool rollout transition", () => {
+  it("releases the mode gate when the first handshake fails", async () => {
+    const pool = makePool();
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+      oauth_user_id: "user-1",
+      forward_headers: { authorization: "forwarded" },
+    };
+    prepare.mockReset().mockResolvedValue({ params });
+    const credentialAware = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    let rejectLegacy!: (error: Error) => void;
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise<ConnectedClient>((_resolve, reject) => {
+            rejectLegacy = reject;
+          }),
+      )
+      .mockResolvedValueOnce(credentialAware);
+
+    try {
+      const legacyPending = pool.getLegacySession(
+        "session",
+        params.uuid,
+        params,
+      );
+      await vi.waitFor(() =>
+        expect(connectMetaMcpClient).toHaveBeenCalledTimes(1),
+      );
+      const credentialPending = pool.getCredentialAwareSession(
+        "session",
+        params.uuid,
+        params,
+        undefined,
+        Date.now() + 5_000,
+      );
+      rejectLegacy(new Error("handshake failed"));
+      await expect(legacyPending).rejects.toThrow("handshake failed");
+      await expect(credentialPending).resolves.toBe(credentialAware);
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(2);
+    } finally {
+      await pool.cleanupAll();
+    }
+    expect(pool.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+  });
+
+  it.each(["legacy-first", "credential-first"] as const)(
+    "serializes incompatible concurrent acquisition: %s",
+    async (order) => {
+      const pool = makePool();
+      const params: ServerParameters = {
+        uuid: "server-1",
+        name: "server",
+        description: "",
+        status: "active",
+        stderr: "inherit",
+        created_at: "2026-09-30",
+        type: "STREAMABLE_HTTP",
+        url: "https://provider.test/mcp",
+        oauth_user_id: "user-1",
+        forward_headers: { authorization: "forwarded" },
+      };
+      prepare.mockReset().mockResolvedValue({ params });
+      const cleanup = [
+        vi.fn().mockResolvedValue(undefined),
+        vi.fn().mockResolvedValue(undefined),
+      ];
+      const clients = cleanup.map(
+        (close) =>
+          ({ client: {}, cleanup: close }) as unknown as ConnectedClient,
+      );
+      const releases: Array<(client: ConnectedClient) => void> = [];
+      vi.mocked(connectMetaMcpClient)
+        .mockReset()
+        .mockImplementation(
+          () =>
+            new Promise<ConnectedClient>((resolve) => releases.push(resolve)),
+        );
+      const acquireLegacy = () =>
+        pool.getLegacySession("session", params.uuid, params);
+      const acquireCredential = () =>
+        pool.getCredentialAwareSession(
+          "session",
+          params.uuid,
+          params,
+          undefined,
+          Date.now() + 5_000,
+        );
+      const firstAcquire =
+        order === "legacy-first" ? acquireLegacy : acquireCredential;
+      const secondAcquire =
+        order === "legacy-first" ? acquireCredential : acquireLegacy;
+
+      try {
+        const firstPending = firstAcquire();
+        await vi.waitFor(() =>
+          expect(connectMetaMcpClient).toHaveBeenCalledTimes(1),
+        );
+        const secondPending = secondAcquire();
+        await Promise.resolve();
+        expect(connectMetaMcpClient).toHaveBeenCalledTimes(1);
+
+        releases[0](clients[0]);
+        await expect(firstPending).resolves.toBe(clients[0]);
+        await vi.waitFor(() =>
+          expect(connectMetaMcpClient).toHaveBeenCalledTimes(2),
+        );
+        expect(cleanup[0]).toHaveBeenCalledTimes(1);
+        expect(cleanup[0].mock.invocationCallOrder[0]).toBeLessThan(
+          vi.mocked(connectMetaMcpClient).mock.invocationCallOrder[1],
+        );
+        releases[1](clients[1]);
+        await expect(secondPending).resolves.toBe(clients[1]);
+      } finally {
+        for (const release of releases.slice(2)) release(clients[1]);
+        await pool.cleanupAll();
+      }
+      expect(pool.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+      expect(
+        (
+          pool as unknown as {
+            getTotalConnectionCount(): number;
+          }
+        ).getTotalConnectionCount(),
+      ).toBe(0);
+    },
+  );
+
   it("closes a legacy active entry before credential-aware acquisition in list mode", async () => {
     const pool = makePool();
     const legacyCleanup = vi.fn().mockResolvedValue(undefined);
