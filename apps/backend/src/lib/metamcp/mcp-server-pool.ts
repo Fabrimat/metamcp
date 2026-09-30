@@ -90,6 +90,10 @@ export class McpServerPool {
     ConnectedClient,
     ConnectionReservation
   >();
+  private connectionModes = new WeakMap<
+    ConnectedClient,
+    "legacy" | "credential-aware"
+  >();
 
   // Session cleanup timer
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -318,6 +322,10 @@ export class McpServerPool {
     if (this.administrativeInvalidations.has(serverUuid)) return undefined;
     // Update server params cache
     this.serverParamsCache[cacheKey] = params;
+    await this.evictIncompatibleConnections(
+      cacheKey,
+      legacy ? "legacy" : "credential-aware",
+    );
 
     // Check if we already have an active session for this sessionId and server
     if (
@@ -614,6 +622,11 @@ export class McpServerPool {
       return undefined;
     }
 
+    this.connectionModes.set(
+      connectedClient,
+      legacy ? "legacy" : "credential-aware",
+    );
+
     if (params.type === "STDIO") return connectedClient;
     const ownedClient = connectedClient;
     reservation.client = ownedClient;
@@ -637,6 +650,33 @@ export class McpServerPool {
 
   private isConnectionAvailable(client: ConnectedClient): boolean {
     return !this.connectionReservations.get(client)?.cancelled;
+  }
+
+  private async evictIncompatibleConnections(
+    cacheKey: string,
+    desiredMode: "legacy" | "credential-aware",
+  ): Promise<void> {
+    const incompatible = new Set<ConnectedClient>();
+    for (const servers of Object.values(this.activeSessions)) {
+      const client = servers[cacheKey];
+      if (
+        client &&
+        (this.connectionModes.get(client) ?? "credential-aware") !== desiredMode
+      )
+        incompatible.add(client);
+    }
+    const idle = this.idleSessions[cacheKey];
+    if (
+      idle &&
+      (this.connectionModes.get(idle) ?? "credential-aware") !== desiredMode
+    )
+      incompatible.add(idle);
+    for (const client of incompatible) this.detachClient(client);
+    await Promise.all(
+      [...incompatible].map((client) =>
+        Promise.resolve().then(() => client.cleanup()),
+      ),
+    );
   }
 
   private detachClient(client: ConnectedClient): void {
