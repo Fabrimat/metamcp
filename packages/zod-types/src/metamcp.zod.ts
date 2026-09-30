@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { McpServerTypeEnum } from "./mcp-servers.zod";
-import { OAuthTokensSchema } from "./oauth.zod";
+import { OAuthAuthorizationStateSchema, OAuthTokensSchema } from "./oauth.zod";
 
 export const IOTypeSchema = z.enum(["overlapped", "pipe", "ignore", "inherit"]);
 
@@ -20,6 +20,9 @@ export const ServerParametersSchema = z.object({
   error_status: z.string().optional(),
   oauth_tokens: OAuthTokensSchema.nullable().optional(),
   oauth_user_id: z.string().optional(),
+  oauth_credential_uuid: z.string().uuid().optional(),
+  oauth_token_generation: z.number().int().nonnegative().optional(),
+  oauth_authorization_state: OAuthAuthorizationStateSchema.optional(),
   bearerToken: z.string().nullable().optional(),
   headers: z.record(z.string(), z.string()).nullable().optional(),
   forward_headers: z.record(z.string(), z.string()).optional(),

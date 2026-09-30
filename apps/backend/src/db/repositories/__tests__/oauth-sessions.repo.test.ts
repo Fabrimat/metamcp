@@ -4,6 +4,8 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { OAuthCredentialSnapshot } from "../oauth-sessions.repo";
+
 type Predicate =
   | { type: "eq"; field: string; value: unknown }
   | { type: "and"; predicates: Predicate[] }
@@ -38,11 +40,28 @@ vi.mock("drizzle-orm", () => ({
     field: column.name,
     value,
   }),
-  sql: (strings: TemplateStringsArray) => ({
+  sql: (strings: TemplateStringsArray, ...values: unknown[]) => ({
     type: "sql",
     text: strings.join(""),
+    values,
   }),
 }));
+
+const applySet = (row: Record<string, any>, set: Record<string, any>) => {
+  const next = { ...row };
+  for (const [field, value] of Object.entries(set)) {
+    if (field === "updated_at") continue;
+    if (value?.type === "sql" && value.text.includes("+ 1")) {
+      const source = value.values[0] as { name: string };
+      next[field] = row[source.name] + 1;
+    } else if (value?.type === "sql" && value.text.includes("NOW()")) {
+      next[field] = new Date();
+    } else {
+      next[field] = value;
+    }
+  }
+  return { ...next, updated_at: new Date() };
+};
 
 vi.mock("../../index", () => ({
   db: {
@@ -82,12 +101,7 @@ vi.mock("../../index", () => ({
                 const existing = store.get(key);
                 if (existing) {
                   if (setWhere && !matches(existing, setWhere)) return [];
-                  const { updated_at: _ignored, ...applicable } = set;
-                  const updated = {
-                    ...existing,
-                    ...applicable,
-                    updated_at: now,
-                  };
+                  const updated = applySet(existing, set);
                   store.set(key, updated);
                   return [updated];
                 }
@@ -100,6 +114,12 @@ vi.mock("../../index", () => ({
                   code_verifier: values.code_verifier ?? null,
                   expected_state: values.expected_state ?? null,
                   discovery_state: values.discovery_state ?? null,
+                  authorization_state: values.authorization_state ?? "PENDING",
+                  token_generation: values.token_generation ?? 0,
+                  auth_surface_revision: values.auth_surface_revision ?? 0,
+                  authorization_epoch: values.authorization_epoch ?? null,
+                  provider_subject: values.provider_subject ?? null,
+                  tokens_issued_at: values.tokens_issued_at ?? null,
                   created_at: now,
                   updated_at: now,
                 };
@@ -120,6 +140,12 @@ vi.mock("../../index", () => ({
               code_verifier: values.code_verifier ?? null,
               expected_state: values.expected_state ?? null,
               discovery_state: values.discovery_state ?? null,
+              authorization_state: values.authorization_state ?? "PENDING",
+              token_generation: values.token_generation ?? 0,
+              auth_surface_revision: values.auth_surface_revision ?? 0,
+              authorization_epoch: values.authorization_epoch ?? null,
+              provider_subject: values.provider_subject ?? null,
+              tokens_issued_at: values.tokens_issued_at ?? null,
               created_at: now,
               updated_at: now,
             };
@@ -136,8 +162,7 @@ vi.mock("../../index", () => ({
             const updated: any[] = [];
             for (const [key, row] of store) {
               if (!matches(row, predicate)) continue;
-              const { updated_at: _ignored, ...applicable } = set;
-              const next = { ...row, ...applicable, updated_at: new Date() };
+              const next = applySet(row, set);
               store.set(key, next);
               updated.push(next);
             }
@@ -350,6 +375,135 @@ describe("OAuthSessionsRepository", () => {
     valuesCalls.length = 0;
     onConflictSetCalls.length = 0;
     onConflictTargetCalls.length = 0;
+  });
+
+  async function seedForUser(
+    userId: string,
+    overrides: Partial<OAuthCredentialSnapshot> = {},
+  ): Promise<OAuthCredentialSnapshot> {
+    const row = await repo.create({
+      mcp_server_uuid: serverId,
+      user_id: userId,
+      tokens: { access_token: "original", token_type: "Bearer" },
+    });
+    store.set(keyFor(serverId, userId), { ...row, ...overrides });
+    const stored = await repo.findCredential({ mcp_server_uuid: serverId, user_id: userId });
+    if (!stored) throw new Error("Failed to seed OAuth credential");
+    return stored;
+  }
+
+  async function seedAuthorized(
+    overrides: Partial<OAuthCredentialSnapshot> = {},
+  ): Promise<OAuthCredentialSnapshot> {
+    return seedForUser(userA, {
+      authorization_state: "AUTHORIZED",
+      token_generation: 1,
+      auth_surface_revision: 1,
+      authorization_epoch: "00000000-0000-0000-0000-000000000100",
+      ...overrides,
+    });
+  }
+
+  it("initializes a credential with pending authorization and zero generations", async () => {
+    const row = await repo.create({ mcp_server_uuid: serverId, user_id: userA });
+    expect(row).toMatchObject({
+      authorization_state: "PENDING",
+      token_generation: 0,
+      auth_surface_revision: 0,
+      authorization_epoch: null,
+      provider_subject: null,
+      tokens_issued_at: null,
+    });
+  });
+
+  it("increments only token generation for a routine refresh", async () => {
+    const before = await seedAuthorized({ token_generation: 7, auth_surface_revision: 3 });
+    const after = await repo.compareAndSetRefreshedTokens({
+      credentialUuid: before.uuid,
+      observedGeneration: 7,
+      tokens: { access_token: "new", token_type: "Bearer", refresh_token: "rotated" },
+    });
+    expect(after).toMatchObject({
+      token_generation: 8,
+      auth_surface_revision: 3,
+      authorization_state: "AUTHORIZED",
+      tokens: { access_token: "new", refresh_token: "rotated" },
+    });
+  });
+
+  it("refuses stale success and terminal writes", async () => {
+    const before = await seedAuthorized({ token_generation: 4 });
+    expect(await repo.compareAndSetRefreshedTokens({
+      credentialUuid: before.uuid,
+      observedGeneration: 3,
+      tokens: { access_token: "stale", token_type: "Bearer" },
+    })).toBeUndefined();
+    expect(await repo.compareAndSetTerminalAuthorization({
+      credentialUuid: before.uuid,
+      observedGeneration: 3,
+      state: "REAUTHORIZATION_REQUIRED",
+    })).toBeUndefined();
+    expect((await repo.findCredentialByUuid(before.uuid))?.tokens?.access_token).toBe("original");
+  });
+
+  it("clears tokens and advances both counters on a terminal authorization change", async () => {
+    const before = await seedAuthorized({ token_generation: 4, auth_surface_revision: 6 });
+    const after = await repo.compareAndSetTerminalAuthorization({
+      credentialUuid: before.uuid,
+      observedGeneration: 4,
+      state: "REAUTHORIZATION_REQUIRED",
+    });
+    expect(after).toMatchObject({
+      authorization_state: "REAUTHORIZATION_REQUIRED",
+      token_generation: 5,
+      auth_surface_revision: 7,
+      tokens: null,
+    });
+  });
+
+  it("commits a grant with a new authorization epoch and both counters advanced", async () => {
+    const before = await seedAuthorized({ token_generation: 4, auth_surface_revision: 6 });
+    const epoch = "00000000-0000-0000-0000-000000000101";
+    const after = await repo.commitAuthorizationGrant({
+      credentialUuid: before.uuid,
+      observedGeneration: 4,
+      authorizationEpoch: epoch,
+      providerSubject: "subject-1",
+      tokens: { access_token: "grant", token_type: "Bearer" },
+    });
+    expect(after).toMatchObject({
+      authorization_state: "AUTHORIZED",
+      token_generation: 5,
+      auth_surface_revision: 7,
+      authorization_epoch: epoch,
+      provider_subject: "subject-1",
+      tokens: { access_token: "grant" },
+    });
+    expect(after?.tokens_issued_at).toBeInstanceOf(Date);
+  });
+
+  it("advances both counters when authorization discovery artifacts change", async () => {
+    await seedAuthorized({ token_generation: 4, auth_surface_revision: 6 });
+    const after = await repo.saveAuthorizationArtifacts({
+      mcp_server_uuid: serverId,
+      user_id: userA,
+      discoveryState: { resource: "https://new-resource.example/mcp" },
+    });
+    expect(after).toMatchObject({
+      token_generation: 5,
+      auth_surface_revision: 7,
+      discovery_state: { resource: "https://new-resource.example/mcp" },
+    });
+  });
+
+  it("bumps every principal after a public server auth-surface edit", async () => {
+    await seedForUser("user-a", { auth_surface_revision: 2 });
+    await seedForUser("user-b", { auth_surface_revision: 8 });
+    const rows = await repo.bumpAuthSurfaceForServer(serverId);
+    expect(rows.map((row) => [row.user_id, row.auth_surface_revision])).toEqual([
+      ["user-a", 3],
+      ["user-b", 9],
+    ]);
   });
 
   it("isolates sessions for two users of the same MCP server", async () => {

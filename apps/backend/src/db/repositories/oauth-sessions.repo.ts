@@ -1,8 +1,11 @@
 import { OAuthClientInformation } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   DatabaseOAuthSession,
+  OAuthAuthorizationState,
   OAuthSessionCreateInput,
+  OAuthSessionKey,
   OAuthSessionUpdateInput,
+  UpstreamTokenResponse,
 } from "@repo/zod-types";
 import { and, eq, sql } from "drizzle-orm";
 
@@ -10,7 +13,175 @@ import { classifyOAuthClientRegistration } from "../../lib/oauth-upstream/client
 import { db } from "../index";
 import { oauthSessionsTable } from "../schema";
 
+export type OAuthCredentialKey = OAuthSessionKey;
+export type OAuthCredentialSnapshot = DatabaseOAuthSession;
+export type OAuthDbExecutor = Pick<typeof db, "select" | "update">;
+
+export type AuthorizationArtifactsInput = OAuthCredentialKey & {
+  codeVerifier?: string | null;
+  expectedState?: string | null;
+  discoveryState?: DatabaseOAuthSession["discovery_state"];
+};
+export type ClientRegistrationInput = OAuthCredentialKey & {
+  clientInformation: OAuthClientInformation;
+};
+export type AuthorizationGrantInput = {
+  credentialUuid: string;
+  observedGeneration: number;
+  tokens: UpstreamTokenResponse;
+  authorizationEpoch: string;
+  providerSubject?: string | null;
+};
+export type RefreshedTokensInput = {
+  credentialUuid: string;
+  observedGeneration: number;
+  tokens: UpstreamTokenResponse;
+};
+export type TerminalAuthorizationInput = {
+  credentialUuid: string;
+  observedGeneration: number;
+  state: Extract<OAuthAuthorizationState, "REAUTHORIZATION_REQUIRED" | "REVOKED">;
+};
+
 export class OAuthSessionsRepository {
+  async findCredential(
+    key: OAuthCredentialKey,
+    executor: OAuthDbExecutor = db,
+  ): Promise<OAuthCredentialSnapshot | undefined> {
+    const [row] = await executor
+      .select()
+      .from(oauthSessionsTable)
+      .where(and(
+        eq(oauthSessionsTable.mcp_server_uuid, key.mcp_server_uuid),
+        eq(oauthSessionsTable.user_id, key.user_id),
+      ))
+      .limit(1);
+    return row;
+  }
+
+  async findCredentialByUuid(
+    uuid: string,
+    executor: OAuthDbExecutor = db,
+  ): Promise<OAuthCredentialSnapshot | undefined> {
+    const [row] = await executor.select().from(oauthSessionsTable)
+      .where(eq(oauthSessionsTable.uuid, uuid)).limit(1);
+    return row;
+  }
+
+  async saveAuthorizationArtifacts(
+    input: AuthorizationArtifactsInput,
+  ): Promise<OAuthCredentialSnapshot> {
+    const changesAuthSurface = input.discoveryState !== undefined;
+    const artifacts = {
+      ...(input.codeVerifier !== undefined && { code_verifier: input.codeVerifier }),
+      ...(input.expectedState !== undefined && { expected_state: input.expectedState }),
+      ...(input.discoveryState !== undefined && { discovery_state: input.discoveryState }),
+    };
+    const [row] = await db.insert(oauthSessionsTable).values({
+      mcp_server_uuid: input.mcp_server_uuid,
+      user_id: input.user_id,
+      ...artifacts,
+      ...(changesAuthSurface && {
+        token_generation: 1,
+        auth_surface_revision: 1,
+      }),
+    }).onConflictDoUpdate({
+      target: [oauthSessionsTable.mcp_server_uuid, oauthSessionsTable.user_id],
+      set: {
+        ...artifacts,
+        ...(changesAuthSurface && {
+          token_generation: sql`${oauthSessionsTable.token_generation} + 1`,
+          auth_surface_revision: sql`${oauthSessionsTable.auth_surface_revision} + 1`,
+        }),
+        updated_at: sql`NOW()`,
+      },
+    }).returning();
+    return row;
+  }
+
+  async saveClientRegistration(
+    input: ClientRegistrationInput,
+  ): Promise<OAuthCredentialSnapshot> {
+    const [row] = await db.insert(oauthSessionsTable).values({
+      mcp_server_uuid: input.mcp_server_uuid,
+      user_id: input.user_id,
+      client_information: input.clientInformation,
+      token_generation: 1,
+      auth_surface_revision: 1,
+    }).onConflictDoUpdate({
+      target: [oauthSessionsTable.mcp_server_uuid, oauthSessionsTable.user_id],
+      set: {
+        client_information: input.clientInformation,
+        token_generation: sql`${oauthSessionsTable.token_generation} + 1`,
+        auth_surface_revision: sql`${oauthSessionsTable.auth_surface_revision} + 1`,
+        updated_at: sql`NOW()`,
+      },
+    }).returning();
+    return row;
+  }
+
+  async commitAuthorizationGrant(
+    input: AuthorizationGrantInput,
+  ): Promise<OAuthCredentialSnapshot | undefined> {
+    const [row] = await db.update(oauthSessionsTable).set({
+      tokens: input.tokens,
+      authorization_state: "AUTHORIZED",
+      authorization_epoch: input.authorizationEpoch,
+      provider_subject: input.providerSubject ?? null,
+      tokens_issued_at: sql`NOW()`,
+      token_generation: sql`${oauthSessionsTable.token_generation} + 1`,
+      auth_surface_revision: sql`${oauthSessionsTable.auth_surface_revision} + 1`,
+      updated_at: sql`NOW()`,
+    }).where(and(
+      eq(oauthSessionsTable.uuid, input.credentialUuid),
+      eq(oauthSessionsTable.token_generation, input.observedGeneration),
+    )).returning();
+    return row;
+  }
+
+  async compareAndSetRefreshedTokens(
+    input: RefreshedTokensInput,
+    executor: OAuthDbExecutor = db,
+  ): Promise<OAuthCredentialSnapshot | undefined> {
+    const [row] = await executor.update(oauthSessionsTable).set({
+      tokens: input.tokens,
+      tokens_issued_at: sql`NOW()`,
+      token_generation: sql`${oauthSessionsTable.token_generation} + 1`,
+      updated_at: sql`NOW()`,
+    }).where(and(
+      eq(oauthSessionsTable.uuid, input.credentialUuid),
+      eq(oauthSessionsTable.token_generation, input.observedGeneration),
+      eq(oauthSessionsTable.authorization_state, "AUTHORIZED"),
+    )).returning();
+    return row;
+  }
+
+  async compareAndSetTerminalAuthorization(
+    input: TerminalAuthorizationInput,
+    executor: OAuthDbExecutor = db,
+  ): Promise<OAuthCredentialSnapshot | undefined> {
+    const [row] = await executor.update(oauthSessionsTable).set({
+      tokens: null,
+      authorization_state: input.state,
+      token_generation: sql`${oauthSessionsTable.token_generation} + 1`,
+      auth_surface_revision: sql`${oauthSessionsTable.auth_surface_revision} + 1`,
+      updated_at: sql`NOW()`,
+    }).where(and(
+      eq(oauthSessionsTable.uuid, input.credentialUuid),
+      eq(oauthSessionsTable.token_generation, input.observedGeneration),
+    )).returning();
+    return row;
+  }
+
+  async bumpAuthSurfaceForServer(
+    mcpServerUuid: string,
+  ): Promise<OAuthCredentialSnapshot[]> {
+    return db.update(oauthSessionsTable).set({
+      auth_surface_revision: sql`${oauthSessionsTable.auth_surface_revision} + 1`,
+      updated_at: sql`NOW()`,
+    }).where(eq(oauthSessionsTable.mcp_server_uuid, mcpServerUuid)).returning();
+  }
+
   async saveDynamicClientInformation(
     mcpServerUuid: string,
     userId: string,

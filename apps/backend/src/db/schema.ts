@@ -3,6 +3,7 @@ import {
   McpServerErrorStatusEnum,
   McpServerStatusEnum,
   McpServerTypeEnum,
+  OAuthAuthorizationStateSchema,
   OAuthDiscoveryStateSchema,
   UpstreamTokenResponse,
 } from "@repo/zod-types";
@@ -35,6 +36,10 @@ export const mcpServerTypeEnum = pgEnum(
 export const mcpServerStatusEnum = pgEnum(
   "mcp_server_status",
   toEnumTuple(McpServerStatusEnum.options),
+);
+export const oauthAuthorizationStateEnum = pgEnum(
+  "oauth_authorization_state",
+  toEnumTuple(OAuthAuthorizationStateSchema.options),
 );
 export const mcpServerErrorStatusEnum = pgEnum(
   "mcp_server_error_status",
@@ -140,6 +145,14 @@ export const oauthSessionsTable = pgTable(
       jsonb("discovery_state").$type<
         z.infer<typeof OAuthDiscoveryStateSchema>
       >(),
+    authorization_state: oauthAuthorizationStateEnum("authorization_state")
+      .notNull()
+      .default("PENDING"),
+    token_generation: integer("token_generation").notNull().default(0),
+    auth_surface_revision: integer("auth_surface_revision").notNull().default(0),
+    authorization_epoch: uuid("authorization_epoch"),
+    provider_subject: text("provider_subject"),
+    tokens_issued_at: timestamp("tokens_issued_at", { withTimezone: true }),
     created_at: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

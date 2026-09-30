@@ -1,15 +1,19 @@
 import { OAuthClientInformation } from "@modelcontextprotocol/sdk/shared/auth.js";
-import { UpstreamTokenResponse } from "@repo/zod-types";
+import { DatabaseOAuthSession, UpstreamTokenResponse } from "@repo/zod-types";
 
-type DatabaseOAuthSession = {
-  uuid: string;
-  mcp_server_uuid: string;
-  client_information: OAuthClientInformation | null;
-  tokens: UpstreamTokenResponse | null;
-  code_verifier: string | null;
-  created_at: Date;
-  updated_at: Date;
-};
+// The response deliberately exposes only the session fields used by the
+// existing API; credential epochs and generation counters stay on the
+// repository snapshot until a caller explicitly needs them.
+type SerializableOAuthSession = Pick<
+  DatabaseOAuthSession,
+  | "uuid"
+  | "mcp_server_uuid"
+  | "client_information"
+  | "tokens"
+  | "code_verifier"
+  | "created_at"
+  | "updated_at"
+>;
 
 type SerializedOAuthSession = {
   uuid: string;
@@ -23,7 +27,7 @@ type SerializedOAuthSession = {
 
 export class OAuthSessionsSerializer {
   static serializeOAuthSession(
-    dbSession: DatabaseOAuthSession,
+    dbSession: SerializableOAuthSession,
   ): SerializedOAuthSession {
     return {
       uuid: dbSession.uuid,

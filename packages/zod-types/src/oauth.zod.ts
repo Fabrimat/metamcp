@@ -67,6 +67,16 @@ export const OAuthSessionKeySchema = z.object({
 
 export type OAuthSessionKey = z.infer<typeof OAuthSessionKeySchema>;
 
+export const OAuthAuthorizationStateSchema = z.enum([
+  "PENDING",
+  "AUTHORIZED",
+  "REAUTHORIZATION_REQUIRED",
+  "REVOKED",
+]);
+export type OAuthAuthorizationState = z.infer<
+  typeof OAuthAuthorizationStateSchema
+>;
+
 // OAuth Client schema for registered clients
 export const OAuthClientSchema = z.object({
   client_id: z.string(),
@@ -391,6 +401,12 @@ export const DatabaseOAuthSessionSchema = z.object({
   // the value, both carry NULL. NEVER serialized to the frontend.
   expected_state: z.string().nullable(),
   discovery_state: OAuthDiscoveryStateSchema.nullable(),
+  authorization_state: OAuthAuthorizationStateSchema,
+  token_generation: z.number().int().nonnegative(),
+  auth_surface_revision: z.number().int().nonnegative(),
+  authorization_epoch: z.string().uuid().nullable(),
+  provider_subject: z.string().nullable(),
+  tokens_issued_at: z.date().nullable(),
   created_at: z.date(),
   updated_at: z.date(),
 });

@@ -148,6 +148,13 @@
       "when": 1790007606248,
       "tag": "0020_user_scoped_oauth",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1790755165037,
+      "tag": "0021_resilient_oauth_credentials",
+      "breakpoints": true
     }
   ]
 }

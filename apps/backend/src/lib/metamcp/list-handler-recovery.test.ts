@@ -49,6 +49,12 @@ const oauthSessionWithTokens = (
   code_verifier: null,
   expected_state: null,
   discovery_state: null,
+  authorization_state: "AUTHORIZED",
+  token_generation: 1,
+  auth_surface_revision: 1,
+  authorization_epoch: "00000000-0000-0000-0000-000000000001",
+  provider_subject: null,
+  tokens_issued_at: new Date("2026-09-24T12:00:00Z"),
   created_at: new Date("2026-09-24T12:00:00Z"),
   updated_at: new Date("2026-09-24T12:00:00Z"),
 });
