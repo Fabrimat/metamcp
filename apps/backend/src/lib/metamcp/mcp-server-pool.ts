@@ -59,6 +59,13 @@ type AcquisitionGate = {
   release(): void;
 };
 
+type PendingIdleCreation = {
+  cancelled: boolean;
+  started: boolean;
+  reservation?: ConnectionReservation;
+  done: Promise<void>;
+};
+
 export class McpServerPool {
   // Singleton instance
   private static instance: McpServerPool | null = null;
@@ -102,6 +109,7 @@ export class McpServerPool {
     "legacy" | "credential-aware"
   >();
   private acquisitionGates = new Map<string, AcquisitionGate>();
+  private pendingIdleCreations = new Map<string, PendingIdleCreation>();
 
   // Session cleanup timer
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -290,7 +298,8 @@ export class McpServerPool {
     lockHeld = false,
   ): Promise<ConnectedClient | undefined> {
     const cacheKey = connectionKey(serverUuid, params.oauth_user_id);
-    if (!lockHeld)
+    if (!lockHeld) {
+      if (legacy) await this.cancelPendingIdleCreation(cacheKey);
       return this.withConnectionKeyMode(
         cacheKey,
         legacy ? "legacy" : "credential-aware",
@@ -306,6 +315,7 @@ export class McpServerPool {
             true,
           ),
       );
+    }
     if (this.administrativeInvalidations.has(serverUuid)) {
       logger.warn(
         `Server ${serverUuid} is being administratively invalidated; deferring connection acquisition`,
@@ -530,6 +540,7 @@ export class McpServerPool {
     recoveryContext?: OperationRecoveryContext,
     deadlineAt = recoveryContext?.deadlineAt ?? Date.now() + 30_000,
     legacy = false,
+    onReservation?: (reservation: ConnectionReservation) => void,
   ): Promise<ConnectedClient | undefined> {
     // Check connection limit before attempting to create
     if (!this.canCreateConnection()) {
@@ -587,6 +598,7 @@ export class McpServerPool {
         },
       },
     };
+    onReservation?.(reservation);
     const unregister =
       params.type !== "STDIO" && prepared.credentialUuid
         ? credentialTransportRegistry.register(
@@ -741,6 +753,27 @@ export class McpServerPool {
     }
   }
 
+  private hasLegacyOwnership(cacheKey: string): boolean {
+    if (this.acquisitionGates.get(cacheKey)?.mode === "legacy") return true;
+    for (const servers of Object.values(this.activeSessions)) {
+      const client = servers[cacheKey];
+      if (client && this.connectionModes.get(client) === "legacy") return true;
+    }
+    const idle = this.idleSessions[cacheKey];
+    return !!idle && this.connectionModes.get(idle) === "legacy";
+  }
+
+  private async cancelPendingIdleCreation(cacheKey: string): Promise<void> {
+    const pending = this.pendingIdleCreations.get(cacheKey);
+    if (!pending) return;
+    pending.cancelled = true;
+    if (pending.reservation) {
+      pending.reservation.cancelled = true;
+      await pending.reservation.close?.();
+    }
+    if (pending.started) await pending.done;
+  }
+
   private detachClient(client: ConnectedClient): void {
     for (const [sessionId, servers] of Object.entries(this.activeSessions)) {
       for (const [key, value] of Object.entries(servers)) {
@@ -885,6 +918,7 @@ export class McpServerPool {
     namespaceUuid?: string,
   ): void {
     const cacheKey = connectionKey(serverUuid, params.oauth_user_id);
+    if (this.hasLegacyOwnership(cacheKey)) return;
     // Don't create if we already have an idle session or are already creating one
     if (
       this.idleSessions[cacheKey] ||
@@ -901,13 +935,38 @@ export class McpServerPool {
     // Mark that we're creating an idle session for this server
     this.creatingIdleSessions.add(cacheKey);
     const generation = this.idleSessionGenerations[cacheKey] ?? 0;
+    const pending = {
+      cancelled: false,
+      started: false,
+      done: Promise.resolve(),
+    } as PendingIdleCreation;
 
     // Create the session in the background (fire and forget)
-    this.createNewConnection(params, namespaceUuid)
+    const done = this.withConnectionKeyMode(
+      cacheKey,
+      "credential-aware",
+      async () => {
+        pending.started = true;
+        if (pending.cancelled) return undefined;
+        return this.createNewConnection(
+          params,
+          namespaceUuid,
+          undefined,
+          undefined,
+          undefined,
+          false,
+          (reservation) => {
+            pending.reservation = reservation;
+            if (pending.cancelled) reservation.cancelled = true;
+          },
+        );
+      },
+    )
       .then((newClient) => {
         const currentGeneration = this.idleSessionGenerations[cacheKey] ?? 0;
         if (
           newClient &&
+          !pending.cancelled &&
           !this.idleSessions[cacheKey] &&
           currentGeneration === generation &&
           this.isConnectionAvailable(newClient) &&
@@ -953,7 +1012,11 @@ export class McpServerPool {
         if ((this.idleSessionGenerations[cacheKey] ?? 0) === generation) {
           this.creatingIdleSessions.delete(cacheKey);
         }
+        if (this.pendingIdleCreations.get(cacheKey) === pending)
+          this.pendingIdleCreations.delete(cacheKey);
       });
+    pending.done = done;
+    this.pendingIdleCreations.set(cacheKey, pending);
   }
 
   /**

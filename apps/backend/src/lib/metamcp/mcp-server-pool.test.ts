@@ -32,6 +32,160 @@ const makePool = () =>
 const key = "server-1\u0000";
 
 describe("real pool rollout transition", () => {
+  it("does not health-prewarm a key owned by legacy mode", async () => {
+    const pool = makePool();
+    const legacy = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+      oauth_user_id: "user-1",
+    };
+    vi.mocked(connectMetaMcpClient).mockReset().mockResolvedValue(legacy);
+    try {
+      await pool.getLegacySession("session", params.uuid, params);
+      await (
+        pool as unknown as { checkIdleSessionHealth(): Promise<void> }
+      ).checkIdleSessionHealth();
+      await Promise.resolve();
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(1);
+    } finally {
+      await pool.cleanupAll();
+    }
+  });
+
+  it("cancels and drains pending credential-aware idle before legacy handshake", async () => {
+    const pool = makePool();
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+      oauth_user_id: "user-1",
+    };
+    prepare.mockReset().mockResolvedValue({
+      params,
+      credentialUuid: "pending-idle-credential",
+    });
+    const idleCleanup = vi.fn().mockResolvedValue(undefined);
+    const pendingIdle = {
+      client: {},
+      cleanup: idleCleanup,
+    } as unknown as ConnectedClient;
+    const legacy = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    const releases: Array<(client: ConnectedClient) => void> = [];
+    const unregister = vi.fn();
+    const registerSpy = vi
+      .spyOn(credentialTransportRegistry, "register")
+      .mockReturnValue(unregister);
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockImplementation(
+        () => new Promise<ConnectedClient>((resolve) => releases.push(resolve)),
+      );
+    const state = pool as unknown as {
+      createIdleSessionAsync(uuid: string, value: ServerParameters): void;
+      getTotalConnectionCount(): number;
+    };
+
+    try {
+      state.createIdleSessionAsync(params.uuid, params);
+      await vi.waitFor(() =>
+        expect(connectMetaMcpClient).toHaveBeenCalledTimes(1),
+      );
+      const legacyPending = pool.getLegacySession(
+        "session",
+        params.uuid,
+        params,
+      );
+      await Promise.resolve();
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(1);
+      releases[0](pendingIdle);
+      await vi.waitFor(() => {
+        expect(idleCleanup).toHaveBeenCalledTimes(1);
+        expect(connectMetaMcpClient).toHaveBeenCalledTimes(2);
+      });
+      expect(idleCleanup.mock.invocationCallOrder[0]).toBeLessThan(
+        vi.mocked(connectMetaMcpClient).mock.invocationCallOrder[1],
+      );
+      releases[1](legacy);
+      await expect(legacyPending).resolves.toBe(legacy);
+      expect(idleCleanup).toHaveBeenCalledTimes(1);
+      expect(registerSpy).toHaveBeenCalledTimes(1);
+      expect(unregister).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const release of releases.slice(2)) release(legacy);
+      await pool.cleanupAll();
+      registerSpy.mockRestore();
+    }
+    expect(pool.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+    expect(state.getTotalConnectionCount()).toBe(0);
+  });
+
+  it("releases pending idle ownership after handshake failure", async () => {
+    const pool = makePool();
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+      oauth_user_id: "user-1",
+    };
+    prepare.mockReset().mockResolvedValue({ params });
+    const legacy = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    let rejectIdle!: (error: Error) => void;
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise<ConnectedClient>((_resolve, reject) => {
+            rejectIdle = reject;
+          }),
+      )
+      .mockResolvedValueOnce(legacy);
+    const state = pool as unknown as {
+      createIdleSessionAsync(uuid: string, value: ServerParameters): void;
+    };
+    try {
+      state.createIdleSessionAsync(params.uuid, params);
+      await vi.waitFor(() =>
+        expect(connectMetaMcpClient).toHaveBeenCalledTimes(1),
+      );
+      const legacyPending = pool.getLegacySession(
+        "session",
+        params.uuid,
+        params,
+      );
+      rejectIdle(new Error("idle handshake failed"));
+      await expect(legacyPending).resolves.toBe(legacy);
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(2);
+    } finally {
+      await pool.cleanupAll();
+    }
+  });
+
   it("releases the mode gate when the first handshake fails", async () => {
     const pool = makePool();
     const params: ServerParameters = {
