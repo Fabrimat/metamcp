@@ -3,6 +3,10 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import type { ServerParameters } from "@repo/zod-types";
 
 import {
+  executorEnabledFor,
+  parseOAuthExecutorMode,
+} from "../oauth-upstream/executor-flags";
+import {
   isStructuredUnauthorized,
   OAuthExecutionError,
 } from "../oauth-upstream/oauth-errors";
@@ -238,6 +242,21 @@ export async function executeMcpOperation<T>(
   // Lazy import avoids the pool -> client -> executor initialization cycle.
   const pool =
     options.pool ?? (await import("./mcp-server-pool")).mcpServerPool;
+  const executorEnabled = executorEnabledFor(
+    parseOAuthExecutorMode(),
+    input.operation,
+  );
+  if (!executorEnabled) {
+    await pool.cleanupServerSessions?.(input.serverUuid);
+    const legacy = await pool.getSession(
+      input.sessionId,
+      input.serverUuid,
+      input.params,
+      input.namespaceUuid,
+    );
+    if (!legacy) throw new OAuthExecutionError("temporary_upstream_failure");
+    return input.attempt(legacy);
+  }
   const context: OperationRecoveryContext = {
     deadlineAt: input.deadlineAt,
     healthCheck: options.healthCheck,

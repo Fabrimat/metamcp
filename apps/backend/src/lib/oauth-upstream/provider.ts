@@ -289,11 +289,11 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
 
   async saveCodeVerifier(codeVerifier: string): Promise<void> {
     if (!this.pendingState) throw new Error("Authorization state missing");
-    await oauthSessionsRepository.upsert({
+    await oauthSessionsRepository.saveAuthorizationArtifacts({
       mcp_server_uuid: this.mcpServerUuid,
       user_id: this.userId,
-      code_verifier: codeVerifier,
-      expected_state: this.pendingState,
+      codeVerifier,
+      expectedState: this.pendingState,
     });
   }
 
@@ -380,10 +380,10 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
 
   async saveDiscoveryState(state: OAuthDiscoveryState): Promise<void> {
     this.currentDiscovery = state;
-    await oauthSessionsRepository.upsert({
+    await oauthSessionsRepository.saveAuthorizationArtifacts({
       mcp_server_uuid: this.mcpServerUuid,
       user_id: this.userId,
-      discovery_state: state as unknown as Record<string, unknown>,
+      discoveryState: state as unknown as Record<string, unknown>,
     });
   }
 }

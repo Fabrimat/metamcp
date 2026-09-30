@@ -5,6 +5,8 @@ import {
   GetOAuthSessionResponseSchema,
   RefreshOAuthTokenRequestSchema,
   RefreshOAuthTokenResponseSchema,
+  RevokeOAuthCredentialRequestSchema,
+  RevokeOAuthCredentialResponseSchema,
   StartOAuthAuthorizationRequestSchema,
   StartOAuthAuthorizationResponseSchema,
   UpsertOAuthSessionRequestSchema,
@@ -35,6 +37,10 @@ export const createOAuthRouter = (
       input: z.infer<typeof RefreshOAuthTokenRequestSchema>,
       userId: string,
     ) => Promise<z.infer<typeof RefreshOAuthTokenResponseSchema>>;
+    revokeCredential: (
+      input: z.infer<typeof RevokeOAuthCredentialRequestSchema>,
+      userId: string,
+    ) => Promise<z.infer<typeof RevokeOAuthCredentialResponseSchema>>;
     startAuthorization: (
       input: z.infer<typeof StartOAuthAuthorizationRequestSchema>,
       userId: string,
@@ -80,6 +86,13 @@ export const createOAuthRouter = (
       .output(RefreshOAuthTokenResponseSchema)
       .mutation(async ({ input, ctx }) => {
         return await implementations.refreshToken(input, ctx.user.id);
+      }),
+
+    revokeCredential: protectedProcedure
+      .input(RevokeOAuthCredentialRequestSchema)
+      .output(RevokeOAuthCredentialResponseSchema)
+      .mutation(async ({ input, ctx }) => {
+        return implementations.revokeCredential(input, ctx.user.id);
       }),
 
     // Protected: server-side authorize-URL construction (discovery + DCR +

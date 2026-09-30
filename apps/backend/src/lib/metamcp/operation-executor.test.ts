@@ -9,6 +9,8 @@ import { executeMcpOperation } from "./operation-executor";
 
 const h = vi.hoisted(() => ({
   acquire: vi.fn(),
+  legacyAcquire: vi.fn(),
+  cleanupServer: vi.fn(),
   refresh: vi.fn(),
   markTerminal: vi.fn(),
   invalidate: vi.fn(),
@@ -17,6 +19,8 @@ const h = vi.hoisted(() => ({
 vi.mock("./mcp-server-pool", () => ({
   mcpServerPool: {
     getCredentialAwareSession: h.acquire,
+    getSession: h.legacyAcquire,
+    cleanupServerSessions: h.cleanupServer,
     invalidateCredentialConnections: h.invalidate,
     discardConnection: async (client: { cleanup(): Promise<void> }) => {
       await client.cleanup();
@@ -77,6 +81,7 @@ const execute = (
 
 describe("pooled operation recovery", () => {
   beforeEach(() => {
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
     vi.clearAllMocks();
     attempt.mockReset().mockResolvedValue({ ok: true });
     h.prepare.mockReset().mockResolvedValue({ params });
@@ -91,6 +96,11 @@ describe("pooled operation recovery", () => {
         cleanup: vi.fn(),
       };
     });
+    h.legacyAcquire.mockReset().mockImplementation(async () => ({
+      client: {},
+      cleanup: vi.fn(),
+    }));
+    h.cleanupServer.mockReset().mockResolvedValue(undefined);
     h.refresh
       .mockReset()
       .mockResolvedValue({ kind: "refreshed", credential: credential(5) });
@@ -99,6 +109,29 @@ describe("pooled operation recovery", () => {
       credential: credential(6),
       error: new OAuthExecutionError("reauthorization_required"),
     });
+  });
+
+  it.each([
+    ["off", "tools/list", false],
+    ["list", "tools/list", true],
+    ["list", "tools/call", false],
+    ["all", "tools/call", true],
+  ] as const)("enforces mode %s for %s", async (mode, operation, enabled) => {
+    process.env.MCP_OAUTH_EXECUTOR_MODE = mode;
+    await execute({ operation });
+    expect(h.acquire).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    expect(h.legacyAcquire).toHaveBeenCalledTimes(enabled ? 0 : 1);
+  });
+
+  it("closes credential-aware connections before transitioning to legacy", async () => {
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
+    await execute({ operation: "tools/call" });
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "list";
+    await execute({ operation: "tools/call" });
+    expect(h.cleanupServer).toHaveBeenCalledWith("server");
+    expect(h.cleanupServer.mock.invocationCallOrder[0]).toBeLessThan(
+      h.legacyAcquire.mock.invocationCallOrder[0],
+    );
   });
 
   it("prepares canonical credentials before arbitrary operations", async () => {

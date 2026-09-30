@@ -162,6 +162,7 @@ const invoke = (method: string, extra: Record<string, unknown> = {}) => {
 
 describe("aggregate operations through the OAuth executor", () => {
   beforeEach(async () => {
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
     vi.clearAllMocks();
     h.handlers.clear();
     h.getServers.mockResolvedValue({ server: params });

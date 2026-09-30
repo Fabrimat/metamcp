@@ -387,7 +387,10 @@ describe("OAuthSessionsRepository", () => {
       tokens: { access_token: "original", token_type: "Bearer" },
     });
     store.set(keyFor(serverId, userId), { ...row, ...overrides });
-    const stored = await repo.findCredential({ mcp_server_uuid: serverId, user_id: userId });
+    const stored = await repo.findCredential({
+      mcp_server_uuid: serverId,
+      user_id: userId,
+    });
     if (!stored) throw new Error("Failed to seed OAuth credential");
     return stored;
   }
@@ -405,7 +408,10 @@ describe("OAuthSessionsRepository", () => {
   }
 
   it("initializes a credential with pending authorization and zero generations", async () => {
-    const row = await repo.create({ mcp_server_uuid: serverId, user_id: userA });
+    const row = await repo.create({
+      mcp_server_uuid: serverId,
+      user_id: userA,
+    });
     expect(row).toMatchObject({
       authorization_state: "PENDING",
       token_generation: 0,
@@ -417,11 +423,18 @@ describe("OAuthSessionsRepository", () => {
   });
 
   it("increments only token generation for a routine refresh", async () => {
-    const before = await seedAuthorized({ token_generation: 7, auth_surface_revision: 3 });
+    const before = await seedAuthorized({
+      token_generation: 7,
+      auth_surface_revision: 3,
+    });
     const after = await repo.compareAndSetRefreshedTokens({
       credentialUuid: before.uuid,
       observedGeneration: 7,
-      tokens: { access_token: "new", token_type: "Bearer", refresh_token: "rotated" },
+      tokens: {
+        access_token: "new",
+        token_type: "Bearer",
+        refresh_token: "rotated",
+      },
     });
     expect(after).toMatchObject({
       token_generation: 8,
@@ -433,21 +446,30 @@ describe("OAuthSessionsRepository", () => {
 
   it("refuses stale success and terminal writes", async () => {
     const before = await seedAuthorized({ token_generation: 4 });
-    expect(await repo.compareAndSetRefreshedTokens({
-      credentialUuid: before.uuid,
-      observedGeneration: 3,
-      tokens: { access_token: "stale", token_type: "Bearer" },
-    })).toBeUndefined();
-    expect(await repo.compareAndSetTerminalAuthorization({
-      credentialUuid: before.uuid,
-      observedGeneration: 3,
-      state: "REAUTHORIZATION_REQUIRED",
-    })).toBeUndefined();
-    expect((await repo.findCredentialByUuid(before.uuid))?.tokens?.access_token).toBe("original");
+    expect(
+      await repo.compareAndSetRefreshedTokens({
+        credentialUuid: before.uuid,
+        observedGeneration: 3,
+        tokens: { access_token: "stale", token_type: "Bearer" },
+      }),
+    ).toBeUndefined();
+    expect(
+      await repo.compareAndSetTerminalAuthorization({
+        credentialUuid: before.uuid,
+        observedGeneration: 3,
+        state: "REAUTHORIZATION_REQUIRED",
+      }),
+    ).toBeUndefined();
+    expect(
+      (await repo.findCredentialByUuid(before.uuid))?.tokens?.access_token,
+    ).toBe("original");
   });
 
   it("clears tokens and advances both counters on a terminal authorization change", async () => {
-    const before = await seedAuthorized({ token_generation: 4, auth_surface_revision: 6 });
+    const before = await seedAuthorized({
+      token_generation: 4,
+      auth_surface_revision: 6,
+    });
     const after = await repo.compareAndSetTerminalAuthorization({
       credentialUuid: before.uuid,
       observedGeneration: 4,
@@ -462,7 +484,10 @@ describe("OAuthSessionsRepository", () => {
   });
 
   it("commits a grant with a new authorization epoch and both counters advanced", async () => {
-    const before = await seedAuthorized({ token_generation: 4, auth_surface_revision: 6 });
+    const before = await seedAuthorized({
+      token_generation: 4,
+      auth_surface_revision: 6,
+    });
     const epoch = "00000000-0000-0000-0000-000000000101";
     const after = await repo.commitAuthorizationGrant({
       credentialUuid: before.uuid,
@@ -496,14 +521,86 @@ describe("OAuthSessionsRepository", () => {
     });
   });
 
+  it("does not advance counters for semantically equivalent discovery", async () => {
+    const discovery = {
+      authorizationServerMetadata: {
+        issuer: "https://issuer.example",
+        token_endpoint: "https://issuer.example/token",
+        scopes_supported: ["openid"],
+        token_endpoint_auth_methods_supported: ["client_secret_basic"],
+      },
+    };
+    await seedAuthorized({
+      token_generation: 4,
+      auth_surface_revision: 6,
+      discovery_state: discovery,
+    });
+    const after = await repo.saveAuthorizationArtifacts({
+      mcp_server_uuid: serverId,
+      user_id: userA,
+      discoveryState: structuredClone(discovery),
+    });
+    expect(after).toMatchObject({
+      token_generation: 4,
+      auth_surface_revision: 6,
+    });
+  });
+
+  it.each([
+    ["scopes", { scopes_supported: ["openid", "offline_access"] }],
+    ["endpoint", { token_endpoint: "https://issuer.example/token-v2" }],
+    ["auth method", { token_endpoint_auth_methods_supported: ["none"] }],
+  ])("advances revisions for changed discovery %s", async (_name, metadata) => {
+    await seedAuthorized({
+      token_generation: 4,
+      auth_surface_revision: 6,
+      discovery_state: { authorizationServerMetadata: {} },
+    });
+    const after = await repo.saveAuthorizationArtifacts({
+      mcp_server_uuid: serverId,
+      user_id: userA,
+      discoveryState: { authorizationServerMetadata: metadata },
+    });
+    expect(after).toMatchObject({
+      token_generation: 5,
+      auth_surface_revision: 7,
+    });
+  });
+
+  it("advances revisions once for changed DCR and not for an equivalent replay", async () => {
+    await seedAuthorized({ token_generation: 4, auth_surface_revision: 6 });
+    const client = {
+      client_id: "dynamic-client",
+      _metamcp_registration: "dynamic",
+    } as unknown as OAuthClientInformation;
+    expect(
+      await repo.saveDynamicClientInformation(serverId, userA, client),
+    ).toBe(true);
+    expect(
+      await repo.saveDynamicClientInformation(
+        serverId,
+        userA,
+        structuredClone(client),
+      ),
+    ).toBe(true);
+    expect(
+      await repo.findCredential({ mcp_server_uuid: serverId, user_id: userA }),
+    ).toMatchObject({
+      token_generation: 5,
+      auth_surface_revision: 7,
+    });
+  });
+
   it("bumps every principal after a public server auth-surface edit", async () => {
     await seedForUser("user-a", { auth_surface_revision: 2 });
     await seedForUser("user-b", { auth_surface_revision: 8 });
     const rows = await repo.bumpAuthSurfaceForServer(serverId);
-    expect(rows.map((row) => [row.user_id, row.auth_surface_revision])).toEqual([
-      ["user-a", 3],
-      ["user-b", 9],
-    ]);
+    expect(rows.map((row) => [row.user_id, row.auth_surface_revision])).toEqual(
+      [
+        ["user-a", 3],
+        ["user-b", 9],
+      ],
+    );
   });
 
   it("isolates sessions for two users of the same MCP server", async () => {

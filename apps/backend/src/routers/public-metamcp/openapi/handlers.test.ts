@@ -108,6 +108,7 @@ const invoke = (operation: string) =>
 
 describe("OpenAPI executor routing", () => {
   beforeEach(() => {
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
     vi.clearAllMocks();
     h.stale.mockReset().mockResolvedValue(response);
     h.replacement.mockReset().mockResolvedValue(response);

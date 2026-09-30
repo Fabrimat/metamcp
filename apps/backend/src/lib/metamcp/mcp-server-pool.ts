@@ -8,6 +8,7 @@ import {
   type PreparedCredential,
 } from "../oauth-upstream/credential-manager";
 import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
+import { parseOAuthRefreshSafetyWindowMs } from "../oauth-upstream/executor-flags";
 import { OAuthExecutionError } from "../oauth-upstream/oauth-errors";
 import {
   ConnectedClient,
@@ -270,7 +271,7 @@ export class McpServerPool {
         : await credentialManager.prepare({
             params,
             deadlineAt,
-            refreshWindowMs: 60_000,
+            refreshWindowMs: parseOAuthRefreshSafetyWindowMs(),
             allowProactiveRefresh: recoveryContext?.allowProactiveRefresh,
           });
     params = prepared.params;
@@ -494,7 +495,7 @@ export class McpServerPool {
         : await credentialManager.prepare({
             params,
             deadlineAt,
-            refreshWindowMs: 60_000,
+            refreshWindowMs: parseOAuthRefreshSafetyWindowMs(),
           }));
     params = prepared.params;
     const cacheKey = connectionKey(params.uuid, params.oauth_user_id);
@@ -1363,7 +1364,7 @@ export class McpServerPool {
   /**
    * Clean up all sessions for a specific server
    */
-  private async cleanupServerSessions(serverUuid: string): Promise<void> {
+  async cleanupServerSessions(serverUuid: string): Promise<void> {
     // Bump generation and release the guard FIRST — before any await — so that
     // an in-flight idle creation that resolves during the cleanup loop below
     // (e.g. while we await an active-session cleanup) sees a stale generation
@@ -1501,10 +1502,6 @@ export class McpServerPool {
    */
   private async checkIdleSessionHealth(): Promise<void> {
     const cacheKeys = Object.keys(this.idleSessions);
-    if (cacheKeys.length === 0) {
-      return;
-    }
-
     for (const cacheKey of cacheKeys) {
       const serverUuid = serverUuidFromConnectionKey(cacheKey);
       const client = this.idleSessions[cacheKey];

@@ -11,6 +11,7 @@ import {
   credentialManager,
   type PreparedCredential,
 } from "../oauth-upstream/credential-manager";
+import { parseOAuthRefreshSafetyWindowMs } from "../oauth-upstream/executor-flags";
 import { ProcessManagedStdioTransport } from "../stdio-transport/process-managed-transport";
 import { metamcpLogStore } from "./log-store";
 import {
@@ -19,8 +20,6 @@ import {
 } from "./operation-executor";
 import { serverErrorTracker } from "./server-error-tracker";
 import { resolveEnvVariables } from "./utils";
-
-const EXPIRY_REFRESH_BUFFER_MS = 60_000;
 
 export interface ConnectedClient {
   client: Client;
@@ -195,7 +194,7 @@ export const connectMetaMcpClient = async (
     prepared = await credentialManager.prepare({
       params: serverParams,
       deadlineAt: context.deadlineAt,
-      refreshWindowMs: EXPIRY_REFRESH_BUFFER_MS,
+      refreshWindowMs: parseOAuthRefreshSafetyWindowMs(),
       allowProactiveRefresh: context.allowProactiveRefresh,
     });
     serverParams = prepared.params;

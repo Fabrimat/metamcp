@@ -4,16 +4,23 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { Request } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { sessions, connect } = vi.hoisted(() => ({
+const { sessions, connect, stdioStart } = vi.hoisted(() => ({
   connect: vi.fn(),
+  stdioStart: vi.fn(),
   sessions: {
     findByMcpServerAndUser: vi.fn(),
     findCredential: vi.fn(),
     compareAndSetRefreshedTokens: vi.fn(),
     compareAndSetTerminalAuthorization: vi.fn(),
     commitAuthorizationGrant: vi.fn(),
+    saveAuthorizationArtifacts: vi.fn(),
     upsert: vi.fn(),
     compareAndSetExpectedState: vi.fn(),
+  },
+}));
+vi.mock("../../lib/stdio-transport/process-managed-transport", () => ({
+  ProcessManagedStdioTransport: class extends EventEmitter {
+    start = stdioStart;
   },
 }));
 vi.mock("../../db/index", () => ({ db: {}, pool: { connect } }));
@@ -43,6 +50,26 @@ import { oauthImplementations } from "../../trpc/oauth.impl";
 import { createTransport } from "./server";
 
 const uuid = "00000000-0000-4000-8000-000000000003";
+
+it("starts STDIO despite a matching ERROR-health server", async () => {
+  stdioStart.mockResolvedValue(undefined);
+  vi.mocked(mcpServersRepository.findAll).mockResolvedValue([
+    {
+      uuid,
+      name: "stdio",
+      type: "STDIO",
+      command: "node",
+      args: ["server.js"],
+      error_status: "ERROR",
+    },
+  ] as never);
+  await expect(
+    createTransport({
+      query: { transportType: "STDIO", command: "node", args: "server.js" },
+    } as unknown as Request),
+  ).resolves.toBeDefined();
+  expect(stdioStart).toHaveBeenCalledTimes(1);
+});
 
 function directFixture(type: "SSE" | "STREAMABLE_HTTP") {
   vi.mocked(mcpServersRepository.findByUuid).mockResolvedValue({
@@ -638,6 +665,7 @@ describe("direct Inspector proxy persisted OAuth", () => {
         url: "https://mcp.example/mcp",
         headers: {},
         redirect_uri: null,
+        error_status: "ERROR",
       };
       const session: Record<string, unknown> = {
         uuid: "credential-a",
@@ -686,6 +714,20 @@ describe("direct Inspector proxy persisted OAuth", () => {
           return session as never;
         },
       );
+      sessions.saveAuthorizationArtifacts.mockImplementation(async (input) => {
+        Object.assign(session, {
+          ...(input.codeVerifier !== undefined && {
+            code_verifier: input.codeVerifier,
+          }),
+          ...(input.expectedState !== undefined && {
+            expected_state: input.expectedState,
+          }),
+          ...(input.discoveryState !== undefined && {
+            discovery_state: input.discoveryState,
+          }),
+        });
+        return { ...session };
+      });
       sessions.commitAuthorizationGrant.mockImplementation(async (input) => {
         if (input.observedGeneration !== session.token_generation)
           return undefined;

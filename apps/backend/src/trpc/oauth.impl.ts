@@ -10,6 +10,8 @@ import {
   GetOAuthSessionResponseSchema,
   RefreshOAuthTokenRequestSchema,
   RefreshOAuthTokenResponseSchema,
+  RevokeOAuthCredentialRequestSchema,
+  RevokeOAuthCredentialResponseSchema,
   StartOAuthAuthorizationRequestSchema,
   StartOAuthAuthorizationResponseSchema,
   UpsertOAuthSessionRequestSchema,
@@ -23,17 +25,23 @@ import {
   mcpServersRepository,
   oauthSessionsRepository,
 } from "../db/repositories";
+import type { OAuthCredentialSnapshot } from "../db/repositories/oauth-sessions.repo";
 import { OAuthSessionsSerializer } from "../db/serializers";
 import { resolveOAuthClientMetadataUrl } from "../lib/oauth-upstream/client-metadata-url";
 import {
   isQuarantinedOAuthClient,
   OAuthClientConfirmationRequiredError,
 } from "../lib/oauth-upstream/client-registration";
+import { OAuthExecutionError } from "../lib/oauth-upstream/oauth-errors";
 import { OAuthUpstreamClientProvider } from "../lib/oauth-upstream/provider";
 import {
   applyAuthorizationProfile,
   resolveOAuthProviderProfile,
 } from "../lib/oauth-upstream/provider-profile";
+import type {
+  OAuthRefreshCoordinator,
+  TerminalAuthorizationResult,
+} from "../lib/oauth-upstream/refresh-coordinator";
 import { tryRefreshUpstreamTokens } from "../lib/oauth-upstream/refresh-on-401";
 import { parseUpstreamState } from "../lib/oauth-upstream/state";
 import {
@@ -97,6 +105,37 @@ function upstreamErrorResponse(error: UpstreamTokenError) {
     error_description: error.message,
     upstream_status: error.diagnostic.httpStatus ?? 0,
   };
+}
+
+const MAX_REVOKE_CAS_CONFLICTS = 3;
+
+export async function revokeCredentialWithCoordinator(
+  initial: OAuthCredentialSnapshot,
+  deadlineAt: number,
+  coordinator: Pick<OAuthRefreshCoordinator, "markTerminal">,
+): Promise<OAuthCredentialSnapshot> {
+  let current = initial;
+  for (let conflicts = 0; conflicts <= MAX_REVOKE_CAS_CONFLICTS; conflicts++) {
+    if (Date.now() >= deadlineAt) throw new OAuthExecutionError("timeout");
+    const result: TerminalAuthorizationResult = await coordinator.markTerminal({
+      key: {
+        mcp_server_uuid: current.mcp_server_uuid,
+        user_id: current.user_id,
+      },
+      observedGeneration: current.token_generation,
+      deadlineAt,
+      reason: "revoked",
+    });
+    if (result.kind === "terminal") return result.credential;
+    if (result.kind === "temporary_failure") throw result.error;
+    if (
+      result.credential.authorization_state === "REAUTHORIZATION_REQUIRED" ||
+      result.credential.authorization_state === "REVOKED"
+    )
+      return result.credential;
+    current = result.credential;
+  }
+  throw new OAuthExecutionError("temporary_upstream_failure");
 }
 
 // Authorize the caller against the referenced MCP server and resolve its
@@ -539,6 +578,54 @@ export const oauthImplementations = {
           error_description: result.errorDescription,
           upstream_status: result.upstreamStatus,
         };
+    }
+  },
+
+  revokeCredential: async (
+    input: z.infer<typeof RevokeOAuthCredentialRequestSchema>,
+    userId: string,
+  ): Promise<z.infer<typeof RevokeOAuthCredentialResponseSchema>> => {
+    const serverResolution = await resolveOwnedServerUrl(
+      input.mcp_server_uuid,
+      userId,
+    );
+    if (!serverResolution.ok)
+      return { success: false, ...serverResolution.error };
+    const credential = await oauthSessionsRepository.findCredential({
+      mcp_server_uuid: input.mcp_server_uuid,
+      user_id: userId,
+    });
+    if (!credential) return { success: false, error: "session_not_found" };
+    const serverUrl = serverResolution.url;
+    const { OAuthRefreshCoordinator } =
+      await import("../lib/oauth-upstream/refresh-coordinator");
+    const coordinator = new OAuthRefreshCoordinator({
+      resolveTokenContext: async (canonical) =>
+        resolveOAuthTokenContext({
+          serverUrl,
+          clientInformation: canonical.client_information,
+          discoveryState: canonical.discovery_state,
+          provider: new OAuthUpstreamClientProvider({
+            mcpServerUuid: canonical.mcp_server_uuid,
+            userId: canonical.user_id,
+            serverUrl,
+            redirectUriOverride: null,
+          }),
+        }),
+    });
+    try {
+      await revokeCredentialWithCoordinator(
+        credential,
+        Date.now() + 5_000,
+        coordinator,
+      );
+      return { success: true, message: "OAuth credential revoked" };
+    } catch (error) {
+      const code =
+        error instanceof OAuthExecutionError
+          ? error.failureCode
+          : "temporary_upstream_failure";
+      return { success: false, error: code };
     }
   },
 

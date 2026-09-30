@@ -3,9 +3,37 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OAuthSessionsRepository } from "../db/repositories/oauth-sessions.repo";
 import {
   buildPreRegisteredClientInformation,
+  hasOAuthAuthSurfaceChanged,
   persistPreRegisteredOAuthClient,
   resolveRedirectUri,
 } from "./pre-registered-oauth";
+
+describe("OAuth server-wide auth surface", () => {
+  const base = {
+    url: "https://old.example/mcp",
+    type: "STREAMABLE_HTTP",
+    bearerToken: "static",
+    headers: { "x-tenant": "a" },
+    forward_headers: {},
+    redirect_uri: null,
+  };
+  it.each([
+    ["URL", { url: "https://new.example/mcp" }],
+    ["transport", { type: "SSE" }],
+    ["bearer", { bearerToken: "next" }],
+    ["headers", { headers: { "x-tenant": "b" } }],
+    [
+      "forwarded headers",
+      { forward_headers: { authorization: "authorization" } },
+    ],
+    ["redirect", { redirect_uri: "http://127.0.0.1:8765/callback" }],
+  ])("detects %s changes", (_name, change) => {
+    expect(hasOAuthAuthSurfaceChanged(base, { ...base, ...change })).toBe(true);
+  });
+  it("ignores semantically equivalent structured values", () => {
+    expect(hasOAuthAuthSurfaceChanged(base, structuredClone(base))).toBe(false);
+  });
+});
 
 const REDIRECT_URI = "https://metamcp.example.com/fe-oauth/callback";
 

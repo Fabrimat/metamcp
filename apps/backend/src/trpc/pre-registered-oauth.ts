@@ -7,6 +7,20 @@ import type { OAuthSessionsRepository } from "../db/repositories/oauth-sessions.
 import { resolveOAuthClientMetadataUrl } from "../lib/oauth-upstream/client-metadata-url";
 import { isManualOAuthClient } from "../lib/oauth-upstream/client-registration";
 
+export function hasOAuthAuthSurfaceChanged(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+): boolean {
+  return (
+    before.url !== after.url ||
+    before.type !== after.type ||
+    before.bearerToken !== after.bearerToken ||
+    !isDeepStrictEqual(before.headers, after.headers) ||
+    !isDeepStrictEqual(before.forward_headers, after.forward_headers) ||
+    before.redirect_uri !== after.redirect_uri
+  );
+}
+
 // Build the full `oauth_sessions.client_information` jsonb from
 // user-supplied pre-registration fields. `redirectUri` is resolved by the
 // caller (persistPreRegisteredOAuthClient, below): the per-server

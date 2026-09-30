@@ -355,6 +355,19 @@ export const RefreshOAuthTokenResponseSchema = z.union([
   }),
 ]);
 
+export const RevokeOAuthCredentialRequestSchema = z.object({
+  mcp_server_uuid: z.string().uuid(),
+});
+
+export const RevokeOAuthCredentialResponseSchema = z.union([
+  z.object({ success: z.literal(true), message: z.string() }),
+  z.object({
+    success: z.literal(false),
+    error: z.string(),
+    error_description: z.string().optional(),
+  }),
+]);
+
 // Repository-specific schemas.
 //
 // `tokens` is typed against UpstreamTokenResponseSchema (RFC 6749 +

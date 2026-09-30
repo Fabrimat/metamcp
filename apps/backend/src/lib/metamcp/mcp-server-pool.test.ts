@@ -5,6 +5,7 @@ import { credentialTransportRegistry } from "../oauth-upstream/credential-transp
 import { ConnectedClient, connectMetaMcpClient } from "./client";
 import { McpServerPool } from "./mcp-server-pool";
 import { executeMcpOperation } from "./operation-executor";
+import { serverErrorTracker } from "./server-error-tracker";
 
 vi.mock("../config.service", () => ({
   configService: { getSessionLifetime: vi.fn().mockResolvedValue(null) },
@@ -31,6 +32,10 @@ const makePool = () =>
 const key = "server-1\u0000";
 
 describe("idle health credential-aware operations", () => {
+  beforeEach(() => {
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
+    delete process.env.MCP_OAUTH_REFRESH_SAFETY_WINDOW_MS;
+  });
   it("cleans the pinged replacement while the captured idle client belongs to a concurrent request", async () => {
     const pool = new (McpServerPool as unknown as new (
       idle: number,
@@ -167,6 +172,7 @@ describe("idle health credential-aware operations", () => {
   });
 
   it("prepares before ping and preserves the idle slot with a five-second deadline", async () => {
+    process.env.MCP_OAUTH_REFRESH_SAFETY_WINDOW_MS = "300000";
     const pool = makePool();
     const ping = vi.fn().mockResolvedValue({});
     const idle = {
@@ -198,7 +204,7 @@ describe("idle health credential-aware operations", () => {
         expect.objectContaining({
           params,
           deadlineAt: expect.any(Number),
-          refreshWindowMs: 60_000,
+          refreshWindowMs: 300_000,
         }),
       );
       const deadline = prepare.mock.calls[0][0].deadlineAt;
@@ -216,6 +222,32 @@ describe("idle health credential-aware operations", () => {
     } finally {
       await pool.cleanupAll();
     }
+  });
+
+  it("recreates an ERROR-health cached server instead of treating health as eligibility", async () => {
+    const pool = makePool();
+    const params = {
+      uuid: "server-1",
+      name: "server",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+    } as ServerParameters;
+    const state = pool as unknown as {
+      serverParamsCache: Record<string, ServerParameters>;
+      checkIdleSessionHealth(): Promise<void>;
+      createIdleSessionAsync(
+        serverUuid: string,
+        params: ServerParameters,
+      ): void;
+    };
+    state.serverParamsCache[key] = params;
+    const create = vi
+      .spyOn(state, "createIdleSessionAsync")
+      .mockImplementation(() => undefined);
+    vi.mocked(serverErrorTracker.isServerInErrorState).mockResolvedValue(true);
+    await state.checkIdleSessionHealth();
+    expect(create).toHaveBeenCalledWith("server-1", params);
+    expect(serverErrorTracker.isServerInErrorState).not.toHaveBeenCalled();
   });
 });
 

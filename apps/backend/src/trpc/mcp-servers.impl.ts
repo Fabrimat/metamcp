@@ -1,5 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
-
 import {
   BulkImportMcpServersRequestSchema,
   BulkImportMcpServersResponseSchema,
@@ -27,7 +25,10 @@ import { clearOverrideCache } from "../lib/metamcp/metamcp-middleware/tool-overr
 import { metaMcpServerPool } from "../lib/metamcp/metamcp-server-pool";
 import { serverErrorTracker } from "../lib/metamcp/server-error-tracker";
 import { convertDbServerToParams } from "../lib/metamcp/utils";
-import { persistPreRegisteredOAuthClient } from "./pre-registered-oauth";
+import {
+  hasOAuthAuthSurfaceChanged,
+  persistPreRegisteredOAuthClient,
+} from "./pre-registered-oauth";
 
 export const mcpServersImplementations = {
   create: async (
@@ -425,16 +426,10 @@ export const mcpServersImplementations = {
         };
       }
 
-      const authSurfaceChanged =
-        server.url !== updatedServer.url ||
-        server.type !== updatedServer.type ||
-        server.bearerToken !== updatedServer.bearerToken ||
-        !isDeepStrictEqual(server.headers, updatedServer.headers) ||
-        !isDeepStrictEqual(
-          server.forward_headers,
-          updatedServer.forward_headers,
-        ) ||
-        server.redirect_uri !== updatedServer.redirect_uri;
+      const authSurfaceChanged = hasOAuthAuthSurfaceChanged(
+        server,
+        updatedServer,
+      );
       if (authSurfaceChanged) {
         await oauthSessionsRepository.bumpAuthSurfaceForServer(
           updatedServer.uuid,

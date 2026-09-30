@@ -11,6 +11,7 @@ vi.mock("../../db/repositories", () => ({
     findByMcpServerAndUser: vi.fn(),
     upsert: vi.fn(),
     saveDynamicClientInformation: vi.fn(),
+    saveAuthorizationArtifacts: vi.fn(),
   },
 }));
 
@@ -55,9 +56,8 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
       }),
       findByMcpServerAndUser: repositories.oauthSessionsRepository
         .findByMcpServerAndUser as ReturnType<typeof vi.fn>,
-      upsert: repositories.oauthSessionsRepository.upsert as ReturnType<
-        typeof vi.fn
-      >,
+      upsert: repositories.oauthSessionsRepository
+        .saveAuthorizationArtifacts as ReturnType<typeof vi.fn>,
       saveDynamicClientInformation,
     };
   };
@@ -277,8 +277,8 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     expect(upsert).toHaveBeenCalledWith({
       mcp_server_uuid: SERVER,
       user_id: USER,
-      code_verifier: "pkce-verifier",
-      expected_state: state,
+      codeVerifier: "pkce-verifier",
+      expectedState: state,
     });
   });
 
@@ -303,18 +303,18 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     const stateB = await second.state();
     await second.saveCodeVerifier("verifier-B");
     await first.saveCodeVerifier("verifier-A");
-    expect(writes.filter((row) => row.expected_state)).toEqual([
+    expect(writes.filter((row) => row.expectedState)).toEqual([
       {
         mcp_server_uuid: SERVER,
         user_id: USER,
-        expected_state: stateB,
-        code_verifier: "verifier-B",
+        expectedState: stateB,
+        codeVerifier: "verifier-B",
       },
       {
         mcp_server_uuid: SERVER,
         user_id: USER,
-        expected_state: stateA,
-        code_verifier: "verifier-A",
+        expectedState: stateA,
+        codeVerifier: "verifier-A",
       },
     ]);
   });
@@ -352,13 +352,13 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     expect(upsert).toHaveBeenCalledWith({
       mcp_server_uuid: SERVER,
       user_id: USER,
-      discovery_state: expect.objectContaining({
+      discoveryState: expect.objectContaining({
         authorizationServerUrl: "https://configured.example",
       }),
     });
     const persisted = upsert.mock.calls.find(
-      ([input]) => input.discovery_state,
-    )?.[0].discovery_state;
+      ([input]) => input.discoveryState,
+    )?.[0].discoveryState;
     expect(persisted.resourceMetadata).toBeUndefined();
   });
 
@@ -388,7 +388,7 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     expect(upsert).toHaveBeenCalledWith({
       mcp_server_uuid: SERVER,
       user_id: USER,
-      discovery_state: expect.objectContaining({
+      discoveryState: expect.objectContaining({
         authorizationServerUrl: "https://configured.example",
         resourceMetadata,
         resourceMetadataUrl:
@@ -490,7 +490,7 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     expect(upsert).toHaveBeenCalledWith({
       mcp_server_uuid: SERVER,
       user_id: USER,
-      discovery_state: discoveryState,
+      discoveryState,
     });
 
     findByMcpServerAndUser.mockResolvedValue({

@@ -14,6 +14,8 @@ vi.mock("../db/repositories", () => ({
     upsert: vi.fn(),
     commitAuthorizationGrant: vi.fn(),
     saveDynamicClientInformation: vi.fn(),
+    saveAuthorizationArtifacts: vi.fn(),
+    findCredential: vi.fn(),
     compareAndSetExpectedState: vi.fn(),
   },
   mcpServersRepository: {
@@ -34,6 +36,23 @@ const stateFor = (uuid: string) =>
 
 beforeEach(async () => {
   const { oauthSessionsRepository } = await import("../db/repositories");
+  vi.mocked(
+    oauthSessionsRepository.saveAuthorizationArtifacts,
+  ).mockImplementation(async (input) => {
+    return oauthSessionsRepository.upsert({
+      mcp_server_uuid: input.mcp_server_uuid,
+      user_id: input.user_id,
+      ...(input.codeVerifier !== undefined && {
+        code_verifier: input.codeVerifier,
+      }),
+      ...(input.expectedState !== undefined && {
+        expected_state: input.expectedState,
+      }),
+      ...(input.discoveryState !== undefined && {
+        discovery_state: input.discoveryState,
+      }),
+    } as never);
+  });
   vi.mocked(
     oauthSessionsRepository.compareAndSetExpectedState,
   ).mockResolvedValue(true);
@@ -119,7 +138,7 @@ describe("persisted OAuth protocol context", () => {
     );
     return { oauthImplementations, oauthSessionsRepository, session, fetchSpy };
   };
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.restoreAllMocks());
 
   it("consumes a callback when advertised confidential auth lacks its persisted secret", async () => {
@@ -667,7 +686,7 @@ const jsonResponse = (status: number, body: unknown): Response =>
   });
 
 describe("frontend OAuth router user scoping", () => {
-  it("forwards ctx.user.id to get and upsert", async () => {
+  it("forwards ctx.user.id to get, upsert and revoke", async () => {
     const { createOAuthRouter } = await import("@repo/trpc");
     const get = vi.fn().mockResolvedValue({
       success: false as const,
@@ -678,11 +697,16 @@ describe("frontend OAuth router user scoping", () => {
       success: false as const,
       error: "not_saved",
     });
+    const revokeCredential = vi.fn().mockResolvedValue({
+      success: true as const,
+      message: "revoked",
+    });
     const implementations = {
       get,
       upsert,
       exchangeToken: vi.fn(),
       refreshToken: vi.fn(),
+      revokeCredential,
       startAuthorization: vi.fn(),
     };
     const caller = createOAuthRouter(implementations).createCaller({
@@ -695,9 +719,11 @@ describe("frontend OAuth router user scoping", () => {
 
     await caller.get(input);
     await caller.upsert(input);
+    await caller.revokeCredential(input);
 
     expect(get).toHaveBeenCalledWith(input, "user-a");
     expect(upsert).toHaveBeenCalledWith(input, "user-a");
+    expect(revokeCredential).toHaveBeenCalledWith(input, "user-a");
   });
 });
 
@@ -3106,5 +3132,65 @@ describe("oauthImplementations.startAuthorization", () => {
 
     expect(exchangeResult.success).toBe(true);
     fetchSpy.mockRestore();
+  });
+});
+
+describe("explicit upstream credential revoke", () => {
+  const credential = (generation: number, state = "AUTHORIZED") =>
+    ({
+      uuid: "credential",
+      mcp_server_uuid: "server",
+      user_id: "user",
+      token_generation: generation,
+      authorization_state: state,
+    }) as never;
+
+  it("retries concurrent refresh generations and returns only terminal state", async () => {
+    const { revokeCredentialWithCoordinator } = await import("./oauth.impl");
+    const markTerminal = vi
+      .fn()
+      .mockResolvedValueOnce({
+        kind: "already_current",
+        credential: credential(6),
+      })
+      .mockResolvedValueOnce({
+        kind: "terminal",
+        credential: credential(7, "REAUTHORIZATION_REQUIRED"),
+      });
+    await expect(
+      revokeCredentialWithCoordinator(credential(5), Date.now() + 5_000, {
+        markTerminal,
+      } as never),
+    ).resolves.toMatchObject({ token_generation: 7 });
+    expect(
+      markTerminal.mock.calls.map(([input]) => input.observedGeneration),
+    ).toEqual([5, 6]);
+  });
+
+  it("fails temporarily after three authorized generation conflicts", async () => {
+    const { revokeCredentialWithCoordinator } = await import("./oauth.impl");
+    const markTerminal = vi
+      .fn()
+      .mockResolvedValueOnce({
+        kind: "already_current",
+        credential: credential(6),
+      })
+      .mockResolvedValueOnce({
+        kind: "already_current",
+        credential: credential(7),
+      })
+      .mockResolvedValueOnce({
+        kind: "already_current",
+        credential: credential(8),
+      })
+      .mockResolvedValueOnce({
+        kind: "already_current",
+        credential: credential(9),
+      });
+    await expect(
+      revokeCredentialWithCoordinator(credential(5), Date.now() + 5_000, {
+        markTerminal,
+      } as never),
+    ).rejects.toMatchObject({ failureCode: "temporary_upstream_failure" });
   });
 });
