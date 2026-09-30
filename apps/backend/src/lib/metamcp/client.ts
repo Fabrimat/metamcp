@@ -12,12 +12,10 @@ import {
   type PreparedCredential,
 } from "../oauth-upstream/credential-manager";
 import { parseOAuthRefreshSafetyWindowMs } from "../oauth-upstream/executor-flags";
+import { OAuthExecutionError } from "../oauth-upstream/oauth-errors";
 import { ProcessManagedStdioTransport } from "../stdio-transport/process-managed-transport";
 import { metamcpLogStore } from "./log-store";
-import {
-  executeWithOAuthRecovery,
-  type OperationRecoveryContext,
-} from "./operation-executor";
+import type { OperationRecoveryContext } from "./operation-executor";
 import { serverErrorTracker } from "./server-error-tracker";
 import { resolveEnvVariables } from "./utils";
 
@@ -37,8 +35,6 @@ export interface ConnectionReservation {
   initialization?: {
     deadlineAt: number;
     invalidateOlder(generation: number): Promise<void>;
-    /** Published before returning the initialized client to its pool owner. */
-    reactiveRecoveryUsed?: boolean;
   };
 }
 
@@ -363,26 +359,28 @@ export const connectMetaMcpClient = async (
     context.observed = prepared;
     return attemptConnect();
   };
-  if (legacy) return initialize();
-  // A pooled envelope owns initialize failures and the observed generation.
-  if (recoveryContext) {
-    if (!prepared) await prepare();
+  const connectOnce = async () => {
+    if (!legacy && !prepared) await prepare();
     return initialize();
+  };
+  if (recoveryContext) return connectOnce();
+  // OAuth recovery is owned by the operation executor. Connection creation
+  // only prepares canonical credentials and performs one bounded attempt.
+  const remaining = context.deadlineAt - Date.now();
+  if (remaining <= 0) throw new OAuthExecutionError("timeout");
+  let timer!: ReturnType<typeof setTimeout>;
+  try {
+    return await Promise.race([
+      connectOnce(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          context.cancelled = true;
+          void context.cancel?.();
+          reject(new OAuthExecutionError("timeout"));
+        }, remaining);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
-  let first = true;
-  const connected = await executeWithOAuthRecovery({
-    params: serverParams,
-    context,
-    retryOnTransportLoss: true,
-    invalidateOlder: reservation?.initialization?.invalidateOlder,
-    attempt: async () => {
-      if (!first || !prepared) await prepare();
-      first = false;
-      return initialize();
-    },
-  });
-  if (reservation?.initialization)
-    reservation.initialization.reactiveRecoveryUsed =
-      context.allowProactiveRefresh === false;
-  return connected;
 };

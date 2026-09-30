@@ -90,10 +90,7 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => {
   return { Client };
 });
 
-import {
-  StreamableHTTPClientTransport,
-  StreamableHTTPError,
-} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
 import { type ConnectedClient, connectMetaMcpClient } from "./client";
@@ -244,7 +241,11 @@ describe("canonical HTTP client preparation", () => {
 });
 
 describe("initialization shares the operation recovery budget", () => {
-  it.each(["operation", "initialize", "normal"] as const)(
+  beforeEach(() => {
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
+  });
+
+  it.each(["operation", "normal"] as const)(
     "preserves the current credential and normal prewarm through %s acquisition",
     async (entry) => {
       const { CredentialManager } = await vi.importActual<
@@ -294,8 +295,6 @@ describe("initialization shares the operation recovery budget", () => {
       });
       prepare.mockImplementation(manager.prepare.bind(manager));
       clientConnect.mockResolvedValue(undefined);
-      if (entry === "initialize")
-        clientConnect.mockRejectedValueOnce(new StreamableHTTPError(401, ""));
       const params = makeServer({ oauth_user_id: "user-a" });
       const pool = makePool();
       const state = pool as unknown as { creatingIdleSessions: Set<string> };
@@ -330,8 +329,8 @@ describe("initialization shares the operation recovery budget", () => {
           await vi.waitFor(() =>
             expect(state.creatingIdleSessions.size).toBe(0),
           );
-          expect(refresh).toHaveBeenCalledTimes(entry === "normal" ? 0 : 1);
-          expect(canonical.token_generation).toBe(entry === "normal" ? 4 : 5);
+          expect(refresh).not.toHaveBeenCalled();
+          expect(canonical.token_generation).toBe(4);
           expect(client.tokenGeneration).toBe(canonical.token_generation);
           expect(cleanup).not.toHaveBeenCalled();
           expect(
@@ -340,7 +339,7 @@ describe("initialization shares the operation recovery budget", () => {
           expect(clientConnect).toHaveBeenCalledTimes(2);
           expect(pool.getPoolStatus()).toMatchObject({
             active: 1,
-            idle: entry === "normal" ? 1 : 0,
+            idle: 1,
           });
           return;
         }
@@ -367,7 +366,7 @@ describe("initialization shares the operation recovery budget", () => {
     },
   );
 
-  it("invalidates older pool owners when initialization itself rotates the credential", async () => {
+  it("does not run a second auth-recovery cascade during direct pool acquisition", async () => {
     const params = makeServer({
       oauth_user_id: "user-a",
       forward_headers: { authorization: "forwarded" },
@@ -378,19 +377,15 @@ describe("initialization shares the operation recovery budget", () => {
       credentialUuid: "credential-a",
       tokenGeneration: ++reads < 3 ? 4 : 5,
     }));
-    clientConnect
-      .mockResolvedValueOnce(undefined)
-      .mockRejectedValueOnce(Object.assign(new Error(""), { status: 401 }))
-      .mockResolvedValueOnce(undefined);
+    const unauthorized = Object.assign(new Error(""), { status: 401 });
+    clientConnect.mockRejectedValue(unauthorized);
     const pool = makePool();
     try {
-      const old = await pool.getSession("old", params.uuid, params);
-      expect(old).toBeDefined();
-      if (!old) throw new Error("expected connected client");
-      const cleanup = vi.spyOn(old, "cleanup");
-      const next = await pool.getSession("new", params.uuid, params);
-      expect(next?.tokenGeneration).toBe(5);
-      expect(cleanup).toHaveBeenCalledTimes(1);
+      await expect(pool.getSession("new", params.uuid, params)).rejects.toBe(
+        unauthorized,
+      );
+      expect(clientConnect).toHaveBeenCalledTimes(1);
+      expect(refresh).not.toHaveBeenCalled();
     } finally {
       await pool.cleanupAll();
     }
@@ -456,49 +451,54 @@ describe("initialization shares the operation recovery budget", () => {
     }));
   });
 
-  it.each(["standalone", "pooled"] as const)(
-    "bounds %s initialize to one refresh and one retry",
-    async (mode) => {
-      const params = makeServer({
-        oauth_user_id: "user-a",
-        forward_headers: { authorization: "forwarded" },
-      });
-      const error = Object.assign(new Error(""), { status: 401 });
-      clientConnect.mockRejectedValue(error);
-      const pool = makePool();
-      try {
-        const result =
-          mode === "standalone"
-            ? connectMetaMcpClient(params)
-            : executeMcpOperation(
-                {
-                  operation: "tools/list",
-                  sessionId: "test",
-                  serverUuid: params.uuid,
-                  params,
-                  deadlineAt: Date.now() + 5000,
-                  retryOnTransportLoss: true,
-                  attempt: vi.fn(),
-                },
-                { pool },
-              );
-        await expect(result).rejects.toBe(error);
-        expect(prepare).toHaveBeenCalledTimes(2);
-        expect(clientConnect).toHaveBeenCalledTimes(2);
-        expect(refresh).toHaveBeenCalledTimes(1);
-        // A freshly rotated short-lived token must not trigger a second proactive refresh.
-        expect(prepare.mock.calls[1][0].allowProactiveRefresh).toBe(false);
-        expect(markTerminal).toHaveBeenCalledWith(
-          expect.objectContaining({
-            observedGeneration: 5,
-            reason: "second_unauthorized",
-          }),
-        );
-      } finally {
-        await pool.cleanupAll();
-      }
-    },
-  );
+  it("bounds pooled initialize to one coordinator refresh and one retry", async () => {
+    const params = makeServer({
+      oauth_user_id: "user-a",
+      forward_headers: { authorization: "forwarded" },
+    });
+    const error = Object.assign(new Error(""), { status: 401 });
+    clientConnect.mockRejectedValue(error);
+    const pool = makePool();
+    try {
+      const result = executeMcpOperation(
+        {
+          operation: "tools/list",
+          sessionId: "test",
+          serverUuid: params.uuid,
+          params,
+          deadlineAt: Date.now() + 5000,
+          retryOnTransportLoss: true,
+          attempt: vi.fn(),
+        },
+        { pool },
+      );
+      await expect(result).rejects.toBe(error);
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(clientConnect).toHaveBeenCalledTimes(2);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      // A freshly rotated short-lived token must not trigger a second proactive refresh.
+      expect(prepare.mock.calls[1][0].allowProactiveRefresh).toBe(false);
+      expect(markTerminal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          observedGeneration: 5,
+          reason: "second_unauthorized",
+        }),
+      );
+    } finally {
+      await pool.cleanupAll();
+    }
+  });
+
+  it("does not refresh a standalone initialize failure", async () => {
+    const error = Object.assign(new Error(""), { status: 401 });
+    clientConnect.mockRejectedValue(error);
+    await expect(
+      connectMetaMcpClient(makeServer({ oauth_user_id: "user-a" })),
+    ).rejects.toBe(error);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(clientConnect).toHaveBeenCalledTimes(1);
+    expect(refresh).not.toHaveBeenCalled();
+  });
 
   it("does not prepare twice before a pooled handshake and arbitrary call", async () => {
     clientConnect.mockResolvedValue(undefined);
@@ -531,19 +531,15 @@ describe("initialization shares the operation recovery budget", () => {
     }
   });
 
-  it("uses canonical refreshed tokens in initialization without mutating caller params", async () => {
-    clientConnect
-      .mockRejectedValueOnce(Object.assign(new Error(""), { status: 401 }))
-      .mockResolvedValueOnce(undefined);
+  it("does not mutate caller params after a standalone initialization failure", async () => {
+    const error = Object.assign(new Error(""), { status: 401 });
+    clientConnect.mockRejectedValue(error);
     const params = makeServer({
       oauth_user_id: "user-a",
       oauth_tokens: { access_token: "OLD", token_type: "Bearer" },
     });
-    const result = await connectMetaMcpClient(params);
-    expect(result?.tokenGeneration).toBe(5);
-    expect(authHeaderOf(MockStreamableHTTPClientTransport.instances[1])).toBe(
-      "Bearer TOKEN_5",
-    );
+    await expect(connectMetaMcpClient(params)).rejects.toBe(error);
+    expect(MockStreamableHTTPClientTransport.instances).toHaveLength(1);
     expect(params.oauth_tokens?.access_token).toBe("OLD");
   });
 

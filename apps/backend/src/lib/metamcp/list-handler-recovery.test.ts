@@ -43,9 +43,6 @@ vi.mock("./mcp-server-pool", () => ({
 vi.mock("./fetch-metamcp", () => ({ getMcpServers: h.getServers }));
 vi.mock("../../db/index", () => ({ db: {}, pool: {} }));
 vi.mock("../../db/repositories", () => ({ oauthSessionsRepository: {} }));
-vi.mock("../oauth-upstream/refresh-on-401", () => ({
-  tryRefreshUpstreamTokens: vi.fn(),
-}));
 vi.mock("../oauth-upstream/refresh-coordinator", () => ({
   OAuthRefreshCoordinator: class {
     refresh = h.refresh;

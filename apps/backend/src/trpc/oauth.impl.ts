@@ -40,9 +40,9 @@ import {
 } from "../lib/oauth-upstream/provider-profile";
 import type {
   OAuthRefreshCoordinator,
+  RefreshCredentialResult,
   TerminalAuthorizationResult,
 } from "../lib/oauth-upstream/refresh-coordinator";
-import { tryRefreshUpstreamTokens } from "../lib/oauth-upstream/refresh-on-401";
 import { parseUpstreamState } from "../lib/oauth-upstream/state";
 import {
   exchangeAuthorizationCode,
@@ -136,6 +136,22 @@ export async function revokeCredentialWithCoordinator(
     current = result.credential;
   }
   throw new OAuthExecutionError("temporary_upstream_failure");
+}
+
+export async function refreshCredentialWithCoordinator(
+  credential: OAuthCredentialSnapshot,
+  deadlineAt: number,
+  coordinator: Pick<OAuthRefreshCoordinator, "refresh">,
+): Promise<RefreshCredentialResult> {
+  return coordinator.refresh({
+    key: {
+      mcp_server_uuid: credential.mcp_server_uuid,
+      user_id: credential.user_id,
+    },
+    expectedGeneration: credential.token_generation,
+    deadlineAt,
+    reason: "manual",
+  });
 }
 
 // Authorize the caller against the referenced MCP server and resolve its
@@ -520,15 +536,8 @@ export const oauthImplementations = {
     };
   },
 
-  // Server-side refresh-token grant. Companion to exchangeToken — same CORS
-  // rationale. Reads the current refresh_token from oauth_sessions, POSTs
-  // to the upstream token endpoint, persists the new tokens (preserving the
-  // refresh_token if the response omits it).
-  // tRPC frontend mutation. Delegates to the shared refresh primitive so
-  // an in-process mutex collapses simultaneous refresh attempts (including
-  // a proxy 401 retry) into a single upstream POST. Without the mutex,
-  // providers that rotate refresh tokens would consume the token on the
-  // first call and reject the second with `invalid_grant`.
+  // Manual frontend refresh uses the same database-locked coordinator as
+  // proactive and reactive executor refreshes.
   refreshToken: async (
     input: z.infer<typeof RefreshOAuthTokenRequestSchema>,
     userId: string,
@@ -541,42 +550,61 @@ export const oauthImplementations = {
       return { success: false as const, ...serverResolution.error };
     }
 
-    const result = await tryRefreshUpstreamTokens({
-      uuid: input.mcp_server_uuid,
-      name: "frontend-refresh",
-      url: serverResolution.url,
-      oauth_user_id: userId,
+    const credential = await oauthSessionsRepository.findCredential({
+      mcp_server_uuid: input.mcp_server_uuid,
+      user_id: userId,
     });
+    if (!credential)
+      return {
+        success: false as const,
+        error: "session_not_found",
+        error_description: "No OAuth session for this MCP server.",
+      };
+    const serverUrl = serverResolution.url;
+    const { OAuthRefreshCoordinator } =
+      await import("../lib/oauth-upstream/refresh-coordinator");
+    const coordinator = new OAuthRefreshCoordinator({
+      resolveTokenContext: async (canonical) =>
+        resolveOAuthTokenContext({
+          serverUrl,
+          clientInformation: canonical.client_information,
+          discoveryState: canonical.discovery_state,
+          provider: new OAuthUpstreamClientProvider({
+            mcpServerUuid: canonical.mcp_server_uuid,
+            userId: canonical.user_id,
+            serverUrl,
+            redirectUriOverride: null,
+          }),
+        }),
+    });
+    const result = await refreshCredentialWithCoordinator(
+      credential,
+      Date.now() + 10_000,
+      coordinator,
+    );
 
-    switch (result.status) {
+    switch (result.kind) {
       case "refreshed":
+      case "already_current":
         return { success: true as const, message: "OAuth tokens refreshed" };
-      case "no_session":
+      case "not_oauth":
         return {
           success: false as const,
           error: "session_not_found",
           error_description: "No OAuth session for this MCP server.",
         };
-      case "no_refresh_token":
+      case "terminal":
         return {
           success: false as const,
-          error: "no_refresh_token",
-          error_description:
-            "OAuth session has no refresh_token; the user must re-authorize.",
+          error: result.error.failureCode,
+          error_description: result.error.message,
         };
-      case "no_client_id":
+      case "temporary_failure":
         return {
           success: false as const,
-          error: "client_information_missing",
-          error_description:
-            "OAuth session has no client_id; cannot refresh tokens.",
-        };
-      case "failed":
-        return {
-          success: false as const,
-          error: result.error ?? "upstream_error",
-          error_description: result.errorDescription,
-          upstream_status: result.upstreamStatus,
+          error: result.error.failureCode,
+          error_description: result.error.message,
+          upstream_status: result.error.diagnostic.httpStatus,
         };
     }
   },

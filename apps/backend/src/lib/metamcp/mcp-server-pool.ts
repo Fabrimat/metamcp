@@ -520,9 +520,7 @@ export class McpServerPool {
     if (
       !legacy &&
       !serverRequiresForwardedHeaders(params) &&
-      recoveryContext?.allowProactiveRefresh !== false &&
-      !this.connectionReservations.get(newClient)?.initialization
-        ?.reactiveRecoveryUsed
+      recoveryContext?.allowProactiveRefresh !== false
     ) {
       this.createIdleSessionAsync(serverUuid, params, namespaceUuid);
     }
@@ -1713,7 +1711,8 @@ export class McpServerPool {
             retryOnTransportLoss: true,
             attempt: (connected) => {
               pingedClient = connected;
-              return connected.client.ping({
+              const { client } = connected;
+              return client.ping({
                 timeout: Math.max(1, deadlineAt - Date.now()),
               });
             },

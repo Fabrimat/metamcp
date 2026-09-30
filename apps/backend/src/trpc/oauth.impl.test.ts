@@ -1,5 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const { coordinatorRefresh, coordinatorMarkTerminal } = vi.hoisted(() => ({
+  coordinatorRefresh: vi.fn(),
+  coordinatorMarkTerminal: vi.fn(),
+}));
+
+vi.mock("../lib/oauth-upstream/refresh-coordinator", () => ({
+  OAuthRefreshCoordinator: class {
+    refresh = coordinatorRefresh;
+    markTerminal = coordinatorMarkTerminal;
+  },
+}));
+
 // vitest hoists vi.mock() to before imports, so the repository mocks fire
 // before oauth.impl loads and grabs the real repositories. The mock
 // factories return fresh vi.fn() instances we can grab via dynamic import
@@ -59,6 +71,11 @@ beforeEach(async () => {
   vi.mocked(oauthSessionsRepository.commitAuthorizationGrant).mockResolvedValue(
     { uuid: "committed" } as never,
   );
+  coordinatorRefresh.mockReset().mockResolvedValue({
+    kind: "refreshed",
+    credential: { token_generation: 2 },
+  });
+  coordinatorMarkTerminal.mockReset();
 });
 
 describe("persisted OAuth protocol context", () => {
@@ -105,6 +122,18 @@ describe("persisted OAuth protocol context", () => {
       oauthSessionsRepository.findByMcpServerAndUser,
     ).mockImplementation(async (_server, user) =>
       user === "user-a" ? (structuredClone(session) as never) : undefined,
+    );
+    vi.mocked(oauthSessionsRepository.findCredential).mockImplementation(
+      async (key) =>
+        key.user_id === "user-a"
+          ? ({
+              ...structuredClone(session),
+              uuid: "00000000-0000-4000-8000-000000000001",
+              user_id: "user-a",
+              authorization_state: "AUTHORIZED",
+              token_generation: 1,
+            } as never)
+          : undefined,
     );
 
     vi.mocked(
@@ -172,7 +201,7 @@ describe("persisted OAuth protocol context", () => {
         "user-a",
       ),
     ).toMatchObject({ success: true });
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
     for (const [url, init] of fetchSpy.mock.calls) {
       expect(url).toBe("https://tokens.example/exchange");
       expect(init?.method).toBe("POST");
@@ -252,7 +281,7 @@ describe("persisted OAuth protocol context", () => {
           "user-a",
         ),
       ).toMatchObject({ success: true });
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
       for (const [url, init] of fetchSpy.mock.calls) {
         expect(url).toBe("https://tokens.example/exchange");
         expect((init?.body as URLSearchParams).get("resource")).toBe(
@@ -325,7 +354,7 @@ describe("persisted OAuth protocol context", () => {
             "user-a",
           ),
         ).toMatchObject({ success: true });
-        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
         for (const [url, init] of fetchSpy.mock.calls) {
           expect(url).toBe("https://configured.example/token");
           expect((init?.body as URLSearchParams).get("resource")).toBe(
@@ -668,12 +697,6 @@ describe("persisted OAuth protocol context", () => {
           "user-a",
         ),
       ).toMatchObject({ success: false, error: "invalid_configuration" });
-      expect(
-        await oauthImplementations.refreshToken(
-          { mcp_server_uuid: serverUuid },
-          "user-a",
-        ),
-      ).toMatchObject({ success: false, error: "invalid_configuration" });
       expect(fetchSpy).not.toHaveBeenCalled();
     },
   );
@@ -755,6 +778,8 @@ describe("oauthImplementations get/upsert authorization", () => {
       oauthImplementations: impl.oauthImplementations,
       findByMcpServerAndUser: repos.oauthSessionsRepository
         .findByMcpServerAndUser as ReturnType<typeof vi.fn>,
+      findCredential: repos.oauthSessionsRepository
+        .findCredential as ReturnType<typeof vi.fn>,
       upsert: repos.oauthSessionsRepository.upsert as ReturnType<typeof vi.fn>,
       findServerByUuid: repos.mcpServersRepository.findByUuid as ReturnType<
         typeof vi.fn
@@ -1233,6 +1258,8 @@ describe("exchangeToken redirect_uri byte-match", () => {
       oauthImplementations: impl.oauthImplementations,
       findByMcpServerAndUser: repos.oauthSessionsRepository
         .findByMcpServerAndUser as ReturnType<typeof vi.fn>,
+      findCredential: repos.oauthSessionsRepository
+        .findCredential as ReturnType<typeof vi.fn>,
       upsert: repos.oauthSessionsRepository.upsert as ReturnType<typeof vi.fn>,
       compareAndSetExpectedState: repos.oauthSessionsRepository
         .compareAndSetExpectedState as ReturnType<typeof vi.fn>,
@@ -1482,6 +1509,8 @@ describe("oauthImplementations.refreshToken", () => {
       oauthImplementations: impl.oauthImplementations,
       findByMcpServerAndUser: repos.oauthSessionsRepository
         .findByMcpServerAndUser as ReturnType<typeof vi.fn>,
+      findCredential: repos.oauthSessionsRepository
+        .findCredential as ReturnType<typeof vi.fn>,
       upsert: repos.oauthSessionsRepository.upsert as ReturnType<typeof vi.fn>,
       compareAndSetExpectedState: repos.oauthSessionsRepository
         .compareAndSetExpectedState as ReturnType<typeof vi.fn>,
@@ -1512,48 +1541,47 @@ describe("oauthImplementations.refreshToken", () => {
 
   const SERVER_UUID = "00000000-0000-0000-0000-000000000def";
 
-  it("POSTs grant_type=refresh_token and persists the new access token", async () => {
-    const {
-      oauthImplementations,
-      findByMcpServerAndUser,
-      upsert,
-      findServerByUuid,
-    } = await loadModule();
+  it("delegates manual refresh to the coordinator with the observed generation", async () => {
+    const { refreshCredentialWithCoordinator } = await import("./oauth.impl");
+    const refresh = vi.fn().mockResolvedValue({
+      kind: "refreshed",
+      credential: { token_generation: 8 },
+    });
+    const credential = {
+      uuid: "00000000-0000-4000-8000-000000000001",
+      mcp_server_uuid: SERVER_UUID,
+      user_id: USER_ID,
+      token_generation: 7,
+    };
+
+    await expect(
+      refreshCredentialWithCoordinator(
+        credential as never,
+        Date.now() + 5_000,
+        { refresh } as never,
+      ),
+    ).resolves.toMatchObject({ kind: "refreshed" });
+    expect(refresh).toHaveBeenCalledExactlyOnceWith({
+      key: { mcp_server_uuid: SERVER_UUID, user_id: USER_ID },
+      expectedGeneration: 7,
+      deadlineAt: expect.any(Number),
+      reason: "manual",
+    });
+  });
+
+  it("routes the public manual refresh mutation through the coordinator", async () => {
+    const { oauthImplementations, findCredential, findServerByUuid } =
+      await loadModule();
 
     findServerByUuid.mockResolvedValue(
       ownedServer(SERVER_UUID, "https://example.com/mcp"),
     );
-    findByMcpServerAndUser.mockResolvedValue({
-      expected_state: stateFor(SERVER_UUID),
+    findCredential.mockResolvedValue({
+      uuid: "00000000-0000-4000-8000-000000000001",
       mcp_server_uuid: SERVER_UUID,
-      code_verifier: null,
-      client_information: {
-        client_id: "client-1",
-        token_endpoint: "https://example.com/token",
-      },
-      tokens: {
-        access_token: "OLD",
-        token_type: "Bearer",
-        refresh_token: "RT_original",
-      },
+      user_id: USER_ID,
+      token_generation: 7,
     });
-    upsert.mockResolvedValue({});
-
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (url, init) => {
-        const urlStr = typeof url === "string" ? url : (url as URL).toString();
-        if (urlStr.includes("/.well-known/")) {
-          return new Response("nope", { status: 404 });
-        }
-        const body = init?.body as URLSearchParams;
-        expect(body.get("grant_type")).toBe("refresh_token");
-        expect(body.get("refresh_token")).toBe("RT_original");
-        return jsonResponse(200, {
-          access_token: "AT_new",
-          token_type: "Bearer",
-        });
-      });
 
     const result = await oauthImplementations.refreshToken(
       { mcp_server_uuid: SERVER_UUID },
@@ -1561,28 +1589,35 @@ describe("oauthImplementations.refreshToken", () => {
     );
 
     expect(result.success).toBe(true);
-    expect(upsert).toHaveBeenCalledWith({
-      mcp_server_uuid: SERVER_UUID,
-      user_id: USER_ID,
-      tokens: expect.objectContaining({
-        access_token: "AT_new",
-        refresh_token: "RT_original",
-      }),
+    expect(coordinatorRefresh).toHaveBeenCalledWith({
+      key: { mcp_server_uuid: SERVER_UUID, user_id: USER_ID },
+      expectedGeneration: 7,
+      deadlineAt: expect.any(Number),
+      reason: "manual",
     });
-    fetchSpy.mockRestore();
   });
 
-  it("returns no_refresh_token when the session has no refresh_token", async () => {
-    const { oauthImplementations, findByMcpServerAndUser, findServerByUuid } =
+  it("returns reauthorization_required for a terminal manual refresh", async () => {
+    const { oauthImplementations, findCredential, findServerByUuid } =
       await loadModule();
     findServerByUuid.mockResolvedValue(
       ownedServer(SERVER_UUID, "https://example.com/mcp"),
     );
-    findByMcpServerAndUser.mockResolvedValue({
-      expected_state: stateFor(SERVER_UUID),
+    const credential = {
+      uuid: "00000000-0000-4000-8000-000000000001",
       mcp_server_uuid: SERVER_UUID,
-      client_information: { client_id: "x" },
-      tokens: { access_token: "x", token_type: "Bearer" },
+      user_id: USER_ID,
+      token_generation: 7,
+    };
+    findCredential.mockResolvedValue(credential);
+    coordinatorRefresh.mockResolvedValue({
+      kind: "terminal",
+      credential,
+      error: {
+        failureCode: "reauthorization_required",
+        message: "OAuth authorization is required.",
+        diagnostic: {},
+      },
     });
 
     const result = await oauthImplementations.refreshToken(
@@ -1590,7 +1625,7 @@ describe("oauthImplementations.refreshToken", () => {
       USER_ID,
     );
     expect(result.success).toBe(false);
-    if (!result.success) expect(result.error).toBe("no_refresh_token");
+    if (!result.success) expect(result.error).toBe("reauthorization_required");
   });
 });
 
