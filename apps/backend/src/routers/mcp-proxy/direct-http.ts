@@ -68,6 +68,7 @@ export async function createDirectHttpTransport(
       }),
   });
   let receiveChannelOpened = false;
+  let receiveOwner: { stop(): Promise<void> } | undefined;
   const transport = new CredentialAwareHttpTransport(
     {
       params,
@@ -115,17 +116,85 @@ export async function createDirectHttpTransport(
             },
           },
         });
+      // The SDK uses one AbortController for its POSTs and automatic GET.
+      // Give the session receive GET its own SDK instance so handing it off
+      // cannot abort accepted POST responses on a draining generation.
+      let receiver: StreamableHTTPClientTransport | undefined;
+      let receiving: Promise<void> | undefined;
+      let receiveAllowed = true;
+      const owner = {
+        async stop() {
+          receiveAllowed = false;
+          if (receiveOwner === owner) receiveOwner = undefined;
+          if (receiver) {
+            receiver.onmessage = undefined;
+            receiver.onerror = undefined;
+            await receiver.close();
+          }
+        },
+      };
+      const openReceive = (): Promise<void> => {
+        if (!receiveAllowed) return Promise.resolve();
+        if (!receiving)
+          receiving = (async () => {
+            await receiveOwner?.stop();
+            if (!receiveAllowed) return;
+            receiveOwner = owner;
+            receiver = new StreamableHTTPClientTransport(url, {
+              fetch: canonicalFetch,
+              sessionId: delegate.sessionId,
+            });
+            receiver.onmessage = (message) => delegate.onmessage?.(message);
+            receiver.onerror = (error) => delegate.onerror?.(error);
+            if (delegate.protocolVersion)
+              receiver.setProtocolVersion(delegate.protocolVersion);
+            try {
+              await receiver.start();
+              if (!receiveAllowed) {
+                await receiver.close();
+                return;
+              }
+              await receiver.resumeStream("");
+            } catch (error) {
+              await owner.stop();
+              throw error;
+            }
+          })();
+        return receiving;
+      };
+      const postFetch: FetchLike = async (input, init) => {
+        const headers = new Headers(init?.headers);
+        if (
+          (init?.method ?? "GET").toUpperCase() === "GET" &&
+          !headers.has("last-event-id")
+        ) {
+          receiveChannelOpened = true;
+          await openReceive();
+          // Suppress only the POST instance's automatic session GET. Its
+          // explicit POST-stream resumptions still use the canonical fetch.
+          return new Response(null, { status: 405 });
+        }
+        return canonicalFetch(input, init);
+      };
       const delegate = new StreamableHTTPClientTransport(url, {
-        fetch: authenticatedFetch,
+        fetch: postFetch,
         sessionId: state.sessionId,
       });
+      const close = delegate.close.bind(delegate);
+      delegate.close = async () => {
+        await owner.stop();
+        await close();
+      };
+      const setProtocolVersion = delegate.setProtocolVersion.bind(delegate);
+      delegate.setProtocolVersion = (version) => {
+        setProtocolVersion(version);
+        receiver?.setProtocolVersion(version);
+      };
       if (state.sessionId && receiveChannelOpened) {
         const start = delegate.start.bind(delegate);
         delegate.start = async () => {
           await start();
-          // Public SDK API opens the session's GET receive channel without
-          // replaying initialize or any previously accepted operation.
-          await delegate.resumeStream("");
+          await openReceive();
         };
       }
       return delegate;
