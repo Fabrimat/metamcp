@@ -185,6 +185,7 @@ export const connectMetaMcpClient = async (
   preparedCredential?: PreparedCredential,
   reservation?: ConnectionReservation,
   recoveryContext?: OperationRecoveryContext,
+  legacy = false,
 ): Promise<ConnectedClient | undefined> => {
   const context = recoveryContext ?? {
     deadlineAt: reservation?.initialization?.deadlineAt ?? Date.now() + 30_000,
@@ -362,6 +363,7 @@ export const connectMetaMcpClient = async (
     context.observed = prepared;
     return attemptConnect();
   };
+  if (legacy) return initialize();
   // A pooled envelope owns initialize failures and the observed generation.
   if (recoveryContext) {
     if (!prepared) await prepare();

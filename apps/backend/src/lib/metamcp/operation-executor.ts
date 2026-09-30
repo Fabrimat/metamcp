@@ -248,7 +248,7 @@ export async function executeMcpOperation<T>(
   );
   if (!executorEnabled) {
     await pool.cleanupServerSessions?.(input.serverUuid);
-    const legacy = await pool.getSession(
+    const legacy = await pool.getLegacySession(
       input.sessionId,
       input.serverUuid,
       input.params,

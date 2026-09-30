@@ -250,6 +250,23 @@ export class McpServerPool {
     );
   }
 
+  async getLegacySession(
+    sessionId: string,
+    serverUuid: string,
+    params: ServerParameters,
+    namespaceUuid?: string,
+  ): Promise<ConnectedClient | undefined> {
+    return this.getCredentialAwareSession(
+      sessionId,
+      serverUuid,
+      params,
+      namespaceUuid,
+      Date.now() + 30_000,
+      undefined,
+      true,
+    );
+  }
+
   async getCredentialAwareSession(
     sessionId: string,
     serverUuid: string,
@@ -257,6 +274,7 @@ export class McpServerPool {
     namespaceUuid: string | undefined,
     deadlineAt: number,
     recoveryContext?: OperationRecoveryContext,
+    legacy = false,
   ): Promise<ConnectedClient | undefined> {
     if (this.administrativeInvalidations.has(serverUuid)) {
       logger.warn(
@@ -266,7 +284,7 @@ export class McpServerPool {
     }
     const cacheKey = connectionKey(serverUuid, params.oauth_user_id);
     const prepared =
-      params.type === "STDIO"
+      legacy || params.type === "STDIO"
         ? { params }
         : await credentialManager.prepare({
             params,
@@ -292,6 +310,7 @@ export class McpServerPool {
           namespaceUuid,
           deadlineAt,
           recoveryContext,
+          legacy,
         );
       }
     }
@@ -370,6 +389,7 @@ export class McpServerPool {
       prepared,
       recoveryContext,
       deadlineAt,
+      legacy,
     );
     if (!newClient) {
       // Creation has another async fence (also used by idle creation). A newer
@@ -386,6 +406,7 @@ export class McpServerPool {
           namespaceUuid,
           deadlineAt,
           recoveryContext,
+          legacy,
         );
       }
       return undefined;
@@ -405,6 +426,7 @@ export class McpServerPool {
         namespaceUuid,
         deadlineAt,
         recoveryContext,
+        legacy,
       );
     }
 
@@ -450,6 +472,7 @@ export class McpServerPool {
     // Idle sessions are created without per-client headers, so they can't be
     // reused when per-client header forwarding is configured.
     if (
+      !legacy &&
       !serverRequiresForwardedHeaders(params) &&
       recoveryContext?.allowProactiveRefresh !== false &&
       !this.connectionReservations.get(newClient)?.initialization
@@ -470,6 +493,7 @@ export class McpServerPool {
     preparedCredential?: PreparedCredential,
     recoveryContext?: OperationRecoveryContext,
     deadlineAt = recoveryContext?.deadlineAt ?? Date.now() + 30_000,
+    legacy = false,
   ): Promise<ConnectedClient | undefined> {
     // Check connection limit before attempting to create
     if (!this.canCreateConnection()) {
@@ -579,6 +603,7 @@ export class McpServerPool {
         prepared,
         reservation,
         recoveryContext,
+        legacy,
       );
     } catch (error) {
       unregister();

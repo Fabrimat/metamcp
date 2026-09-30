@@ -121,7 +121,7 @@ describe("persisted OAuth protocol context", () => {
       session.tokens = input.tokens as typeof session.tokens;
       return {
         ...session,
-        uuid: session.uuid ?? "session",
+        uuid: "session",
         token_generation: 1,
       } as never;
     });
@@ -3192,5 +3192,9 @@ describe("explicit upstream credential revoke", () => {
         markTerminal,
       } as never),
     ).rejects.toMatchObject({ failureCode: "temporary_upstream_failure" });
+    expect(markTerminal).toHaveBeenCalledTimes(4);
+    expect(
+      markTerminal.mock.calls.map(([input]) => input.observedGeneration),
+    ).toEqual([5, 6, 7, 8]);
   });
 });

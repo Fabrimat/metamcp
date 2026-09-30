@@ -31,6 +31,79 @@ const makePool = () =>
 
 const key = "server-1\u0000";
 
+describe("real pool rollout transition", () => {
+  it("cleans credential-aware state before genuinely legacy acquisition", async () => {
+    const pool = makePool();
+    const firstCleanup = vi.fn().mockResolvedValue(undefined);
+    const first = {
+      client: {},
+      cleanup: firstCleanup,
+    } as unknown as ConnectedClient;
+    const legacy = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+      oauth_user_id: "user-1",
+      forward_headers: { authorization: "forwarded" },
+    };
+    prepare.mockReset().mockResolvedValue({ params });
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(legacy);
+    const attempt = vi.fn().mockResolvedValue({ ok: true });
+
+    try {
+      process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
+      await executeMcpOperation(
+        {
+          operation: "tools/call",
+          sessionId: "session",
+          serverUuid: params.uuid,
+          params,
+          deadlineAt: Date.now() + 5_000,
+          retryOnTransportLoss: false,
+          attempt,
+        },
+        { pool },
+      );
+
+      process.env.MCP_OAUTH_EXECUTOR_MODE = "off";
+      await executeMcpOperation(
+        {
+          operation: "tools/call",
+          sessionId: "session",
+          serverUuid: params.uuid,
+          params,
+          deadlineAt: Date.now() + 5_000,
+          retryOnTransportLoss: false,
+          attempt,
+        },
+        { pool },
+      );
+
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(firstCleanup).toHaveBeenCalledTimes(1);
+      expect(firstCleanup.mock.invocationCallOrder[0]).toBeLessThan(
+        vi.mocked(connectMetaMcpClient).mock.invocationCallOrder[1],
+      );
+      expect(vi.mocked(connectMetaMcpClient).mock.calls[1][5]).toBe(true);
+      expect(attempt.mock.calls[1][0]).toBe(legacy);
+    } finally {
+      await pool.cleanupAll();
+    }
+  });
+});
+
 describe("idle health credential-aware operations", () => {
   beforeEach(() => {
     process.env.MCP_OAUTH_EXECUTOR_MODE = "all";

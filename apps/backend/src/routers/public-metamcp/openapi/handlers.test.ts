@@ -24,6 +24,7 @@ vi.mock("../../../lib/metamcp/operation-executor", async (original) => {
 vi.mock("../../../lib/metamcp/mcp-server-pool", () => ({
   mcpServerPool: {
     getSession: h.legacy,
+    getLegacySession: h.legacy,
     getCredentialAwareSession: h.acquire,
     discardConnection: h.discard,
   },

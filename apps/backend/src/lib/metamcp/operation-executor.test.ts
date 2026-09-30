@@ -19,7 +19,7 @@ const h = vi.hoisted(() => ({
 vi.mock("./mcp-server-pool", () => ({
   mcpServerPool: {
     getCredentialAwareSession: h.acquire,
-    getSession: h.legacyAcquire,
+    getLegacySession: h.legacyAcquire,
     cleanupServerSessions: h.cleanupServer,
     invalidateCredentialConnections: h.invalidate,
     discardConnection: async (client: { cleanup(): Promise<void> }) => {
