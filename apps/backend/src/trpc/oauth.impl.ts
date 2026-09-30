@@ -35,7 +35,6 @@ import { parseUpstreamState } from "../lib/oauth-upstream/state";
 import {
   exchangeAuthorizationCode,
   OAuthTokens,
-  redactToken,
   resolveOAuthTokenContext,
   resolveTokenEndpointAuthMethod,
   UpstreamTokenError,
@@ -86,9 +85,9 @@ function valueAsRecord(value: unknown): Record<string, unknown> | null {
 function upstreamErrorResponse(error: UpstreamTokenError) {
   return {
     success: false as const,
-    error: error.oauthError?.error ?? "upstream_error",
-    error_description: error.oauthError?.error_description ?? error.message,
-    upstream_status: error.status,
+    error: error.diagnostic.oauthCode ?? error.failureCode,
+    error_description: error.message,
+    upstream_status: error.diagnostic.httpStatus ?? 0,
   };
 }
 
@@ -412,13 +411,13 @@ export const oauthImplementations = {
       // newer authorize call may have replaced it while the request was pending.
       const terminal =
         error instanceof UpstreamTokenError &&
-        error.status >= 400 &&
-        error.status < 500 &&
-        error.status !== 408 &&
-        error.status !== 429 &&
-        error.oauthError &&
+        (error.diagnostic.httpStatus ?? 0) >= 400 &&
+        (error.diagnostic.httpStatus ?? 0) < 500 &&
+        error.diagnostic.httpStatus !== 408 &&
+        error.diagnostic.httpStatus !== 429 &&
+        error.diagnostic.oauthCode &&
         !["temporarily_unavailable", "server_error"].includes(
-          error.oauthError.error,
+          error.diagnostic.oauthCode,
         );
       await oauthSessionsRepository.compareAndSetExpectedState(
         mcpServerUuid,
@@ -429,17 +428,14 @@ export const oauthImplementations = {
       if (error instanceof UpstreamTokenError) {
         logger.warn(
           `[oauth] upstream token exchange failed — server=${mcpServerUuid} ` +
-            `status=${error.status} error=${error.oauthError?.error ?? "unknown"}`,
+            `status=${error.diagnostic.httpStatus ?? 0} error=${error.failureCode}`,
         );
         return upstreamErrorResponse(error);
       }
       // Any other thrown value is a programmer bug, not an upstream issue.
       // Surface it via logger.error and re-throw so tRPC returns a 500 to
       // the caller instead of masking it as `internal_error`.
-      logger.error(
-        `[oauth] exchangeToken unexpected error for server ${mcpServerUuid}:`,
-        error,
-      );
+      logger.error(`[oauth] exchangeToken unexpected error for server ${mcpServerUuid}`);
       throw error;
     }
 
@@ -463,11 +459,7 @@ export const oauthImplementations = {
       null,
     );
 
-    logger.info(
-      `[oauth] token exchange succeeded — server=${mcpServerUuid} ` +
-        `access_token=${redactToken(tokens.access_token)} ` +
-        `refresh_token=${redactToken(tokens.refresh_token)}`,
-    );
+    logger.info(`[oauth] token exchange succeeded — server=${mcpServerUuid}`);
 
     return {
       success: true as const,

@@ -27,7 +27,6 @@ import logger from "../../utils/logger";
 import { OAuthUpstreamClientProvider } from "./provider";
 import {
   OAuthTokens,
-  redactToken,
   refreshAccessToken,
   resolveOAuthTokenContext,
   resolveTokenEndpointAuthMethod,
@@ -166,22 +165,19 @@ async function doRefresh(
     if (error instanceof UpstreamTokenError) {
       logger.warn(
         `[oauth] proxy refresh failed — server=${serverParams.uuid} ` +
-          `status=${error.status} error=${error.oauthError?.error ?? "unknown"}`,
+          `status=${error.diagnostic.httpStatus ?? 0} error=${error.failureCode}`,
       );
       return {
         status: "failed",
-        error: error.oauthError?.error ?? "upstream_error",
-        errorDescription: error.oauthError?.error_description ?? error.message,
-        upstreamStatus: error.status,
+        error: error.diagnostic.oauthCode ?? error.failureCode,
+        errorDescription: error.message,
+        upstreamStatus: error.diagnostic.httpStatus,
       };
     }
-    logger.error(
-      `[oauth] proxy refresh threw — server=${serverParams.uuid}:`,
-      error,
-    );
+    logger.error(`[oauth] proxy refresh threw — server=${serverParams.uuid}`);
     return {
       status: "failed",
-      error: error instanceof Error ? error.message : "internal_error",
+      error: "internal_error",
     };
   }
 
@@ -196,10 +192,7 @@ async function doRefresh(
     tokens: newTokens,
   });
 
-  logger.info(
-    `[oauth] proxy refresh succeeded — server=${serverParams.uuid} ` +
-      `access_token=${redactToken(newTokens.access_token)}`,
-  );
+  logger.info(`[oauth] proxy refresh succeeded — server=${serverParams.uuid}`);
 
   return { status: "refreshed", tokens: newTokens };
 }

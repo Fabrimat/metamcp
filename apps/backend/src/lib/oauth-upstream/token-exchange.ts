@@ -19,6 +19,10 @@ import { OAuthProtectedResourceMetadataSchema } from "@modelcontextprotocol/sdk/
 import { z } from "zod";
 
 import logger from "../../utils/logger";
+import {
+  OAuthExecutionError,
+  safeOAuthDiagnostic,
+} from "./oauth-errors";
 
 export type TokenEndpointAuthMethod =
   | "none"
@@ -42,32 +46,8 @@ export interface OAuthTokens {
   [key: string]: unknown;
 }
 
-export interface UpstreamOAuthError {
-  error: string;
-  error_description?: string;
-  error_uri?: string;
-}
-
-export class UpstreamTokenError extends Error {
-  readonly status: number;
-  readonly oauthError: UpstreamOAuthError | null;
-
-  constructor(
-    status: number,
-    oauthError: UpstreamOAuthError | null,
-    message?: string,
-  ) {
-    super(
-      message ??
-        oauthError?.error_description ??
-        oauthError?.error ??
-        `Upstream returned HTTP ${status}`,
-    );
-    this.name = "UpstreamTokenError";
-    this.status = status;
-    this.oauthError = oauthError;
-  }
-}
+// Keep the old export for consumers while all new failures use the safe class.
+export { OAuthExecutionError as UpstreamTokenError };
 
 interface PostFormInput {
   tokenEndpoint: string;
@@ -76,13 +56,7 @@ interface PostFormInput {
   clientId: string;
   clientSecret?: string;
   fetchImpl?: typeof fetch;
-}
-
-// Mask a token value for logs. Never log the full token.
-export function redactToken(token: string | undefined | null): string {
-  if (!token) return "<absent>";
-  if (token.length <= 6) return "<short-redacted>";
-  return `${token.slice(0, 6)}***`;
+  deadlineAt?: number;
 }
 
 async function postFormToToken({
@@ -92,6 +66,7 @@ async function postFormToToken({
   clientId,
   clientSecret,
   fetchImpl,
+  deadlineAt,
 }: PostFormInput): Promise<OAuthTokens> {
   const headers = new Headers({
     "Content-Type": "application/x-www-form-urlencoded",
@@ -100,13 +75,13 @@ async function postFormToToken({
 
   if (authMethod === "client_secret_basic") {
     if (!clientSecret) {
-      throw new Error("client_secret_basic requires a client_secret");
+      throw new OAuthExecutionError("invalid_configuration");
     }
     const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
     headers.set("Authorization", `Basic ${basic}`);
   } else if (authMethod === "client_secret_post") {
     if (!clientSecret) {
-      throw new Error("client_secret_post requires a client_secret");
+      throw new OAuthExecutionError("invalid_configuration");
     }
     params.set("client_id", clientId);
     params.set("client_secret", clientSecret);
@@ -116,11 +91,22 @@ async function postFormToToken({
   }
 
   const doFetch = fetchImpl ?? fetch;
-  const response = await doFetch(tokenEndpoint, {
-    method: "POST",
-    headers,
-    body: params,
-  });
+  const timeoutMs = Math.max(1, Math.min(10_000, (deadlineAt ?? Date.now() + 10_000) - Date.now()));
+  const signal = AbortSignal.timeout(timeoutMs);
+  let response: Response;
+  try {
+    response = await doFetch(tokenEndpoint, {
+      method: "POST",
+      headers,
+      body: params,
+      signal,
+    });
+  } catch (error) {
+    // Never attach the fetch error: it may include the request and credentials.
+    const isAbort = signal.aborted ||
+      (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"));
+    throw new OAuthExecutionError(isAbort ? "timeout" : "temporary_upstream_failure");
+  }
 
   let payload: unknown;
   try {
@@ -130,32 +116,30 @@ async function postFormToToken({
   }
 
   if (!response.ok) {
-    const oauthError =
-      payload &&
-      typeof payload === "object" &&
-      typeof (payload as { error?: unknown }).error === "string"
-        ? (payload as UpstreamOAuthError)
-        : null;
-    throw new UpstreamTokenError(response.status, oauthError);
+    const diagnostic = safeOAuthDiagnostic(response, payload);
+    const failureCode = response.status === 408 || response.status === 504
+      ? "timeout"
+      : response.status === 429 || response.status >= 500 ||
+          diagnostic.oauthCode === "temporarily_unavailable" || diagnostic.oauthCode === "server_error"
+        ? "temporary_upstream_failure"
+        : diagnostic.oauthCode === "invalid_grant" || diagnostic.oauthCode === "invalid_token" ||
+            diagnostic.oauthCode === "expired_token" || response.status === 401
+          ? "reauthorization_required"
+          : diagnostic.oauthCode === "invalid_client" || diagnostic.oauthCode === "unauthorized_client"
+            ? "invalid_configuration"
+            : "protocol_error";
+    throw new OAuthExecutionError(failureCode, diagnostic);
   }
 
   if (!payload || typeof payload !== "object") {
-    throw new UpstreamTokenError(
-      response.status,
-      null,
-      "Upstream token endpoint returned a non-JSON 2xx response",
-    );
+    throw new OAuthExecutionError("protocol_error", safeOAuthDiagnostic(response, null));
   }
   const tokens = payload as OAuthTokens;
   if (
     typeof tokens.access_token !== "string" ||
     typeof tokens.token_type !== "string"
   ) {
-    throw new UpstreamTokenError(
-      response.status,
-      null,
-      "Upstream token endpoint response missing access_token or token_type",
-    );
+    throw new OAuthExecutionError("protocol_error", safeOAuthDiagnostic(response, null));
   }
 
   return tokens;
@@ -171,6 +155,7 @@ export interface ExchangeAuthorizationCodeInput {
   authMethod: TokenEndpointAuthMethod;
   resource?: string | URL;
   fetchImpl?: typeof fetch;
+  deadlineAt?: number;
 }
 
 export async function exchangeAuthorizationCode(
@@ -191,6 +176,7 @@ export async function exchangeAuthorizationCode(
     clientId: input.clientId,
     clientSecret: input.clientSecret,
     fetchImpl: input.fetchImpl,
+    deadlineAt: input.deadlineAt,
   });
 }
 
@@ -203,6 +189,7 @@ export interface RefreshAccessTokenInput {
   scope?: string;
   resource?: string | URL;
   fetchImpl?: typeof fetch;
+  deadlineAt?: number;
 }
 
 export async function refreshAccessToken(
@@ -224,6 +211,7 @@ export async function refreshAccessToken(
     clientId: input.clientId,
     clientSecret: input.clientSecret,
     fetchImpl: input.fetchImpl,
+    deadlineAt: input.deadlineAt,
   });
 
   // RFC 6749 §6: refresh response MAY omit refresh_token, in which case the
@@ -330,14 +318,8 @@ export async function resolveOAuthTokenContext(args: {
       state?.resourceMetadata,
     );
     return { tokenEndpoint, discovered, resource };
-  } catch (error) {
-    throw new UpstreamTokenError(0, {
-      error: "invalid_discovery_state",
-      error_description:
-        error instanceof Error
-          ? error.message
-          : "Invalid OAuth discovery state",
-    });
+  } catch {
+    throw new OAuthExecutionError("invalid_configuration");
   }
 }
 
@@ -365,12 +347,8 @@ export async function discoverAuthorizationServerMetadata(
     response = await fetchImpl(wellKnownUrl, {
       headers: { Accept: "application/json" },
     });
-  } catch (error) {
-    logger.warn(
-      `OAuth discovery failed at ${wellKnownUrl.href}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
+  } catch {
+    logger.warn("OAuth discovery failed");
     return null;
   }
   if (!response.ok) return null;
@@ -382,17 +360,11 @@ export async function discoverAuthorizationServerMetadata(
   let data: unknown;
   try {
     data = await response.json();
-  } catch (error) {
-    throw new Error(
-      `OAuth discovery at ${wellKnownUrl.href} returned 2xx but body was not JSON: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
+  } catch {
+    throw new OAuthExecutionError("protocol_error");
   }
   if (!data || typeof data !== "object") {
-    throw new Error(
-      `OAuth discovery at ${wellKnownUrl.href} returned 2xx but body was not a JSON object`,
-    );
+    throw new OAuthExecutionError("protocol_error");
   }
   return data as OAuthAuthorizationServerMetadata;
 }

@@ -41,7 +41,6 @@ import {
   OAuthClientConfirmationRequiredError,
 } from "./client-registration";
 import { createUpstreamState } from "./state";
-import { redactToken } from "./token-exchange";
 
 export interface OAuthUpstreamClientProviderOptions {
   mcpServerUuid: string;
@@ -180,10 +179,7 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
     }
     logger.info(
       `[oauth] ${urlBased ? "URL-based" : "DCR"} client saved — server=${this.mcpServerUuid} ` +
-        `client_id=${clientInformation.client_id} ` +
-        `client_secret=${redactToken(
-          (clientInformation as { client_secret?: string }).client_secret,
-        )}`,
+        `client_id_present=${Boolean(clientInformation.client_id)}`,
     );
   }
 

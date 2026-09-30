@@ -4,7 +4,6 @@ import {
   discoverAuthorizationServerMetadata,
   exchangeAuthorizationCode,
   isUpstreamUnauthorizedError,
-  redactToken,
   refreshAccessToken,
   resolveTokenEndpoint,
   resolveTokenEndpointAuthMethod,
@@ -25,20 +24,6 @@ const textResponse = (status: number, body: string): Response =>
     status,
     headers: { "Content-Type": "text/plain" },
   });
-
-describe("redactToken", () => {
-  it("returns <absent> for null/undefined", () => {
-    expect(redactToken(undefined)).toBe("<absent>");
-    expect(redactToken(null)).toBe("<absent>");
-  });
-  it("returns <short-redacted> for tokens 6 chars or fewer", () => {
-    expect(redactToken("abc")).toBe("<short-redacted>");
-    expect(redactToken("123456")).toBe("<short-redacted>");
-  });
-  it("keeps a short prefix and masks the rest", () => {
-    expect(redactToken("00D5g000xyzabcdef")).toBe("00D5g0***");
-  });
-});
 
 describe("exchangeAuthorizationCode", () => {
   const baseInput = {
@@ -145,7 +130,7 @@ describe("exchangeAuthorizationCode", () => {
     });
   });
 
-  it("throws UpstreamTokenError with parsed OAuth error envelope on 400", async () => {
+  it("throws a safe diagnostic on 400", async () => {
     const fetchImpl = vi.fn<FetchImpl>(async () =>
       jsonResponse(400, {
         error: "invalid_grant",
@@ -159,11 +144,9 @@ describe("exchangeAuthorizationCode", () => {
     }).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(UpstreamTokenError);
-    expect((err as UpstreamTokenError).status).toBe(400);
-    expect((err as UpstreamTokenError).oauthError?.error).toBe("invalid_grant");
-    expect((err as UpstreamTokenError).oauthError?.error_description).toBe(
-      "authentication failure",
-    );
+    expect((err as UpstreamTokenError).diagnostic.httpStatus).toBe(400);
+    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe("invalid_grant");
+    expect(JSON.stringify(err)).not.toContain("authentication failure");
   });
 
   it("throws UpstreamTokenError on 401 without parseable body", async () => {
@@ -173,8 +156,8 @@ describe("exchangeAuthorizationCode", () => {
       fetchImpl,
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(UpstreamTokenError);
-    expect((err as UpstreamTokenError).status).toBe(401);
-    expect((err as UpstreamTokenError).oauthError).toBeNull();
+    expect((err as UpstreamTokenError).diagnostic.httpStatus).toBe(401);
+    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe("unknown_oauth_error");
   });
 
   it("rejects 2xx responses missing access_token", async () => {
@@ -183,7 +166,7 @@ describe("exchangeAuthorizationCode", () => {
     );
     await expect(
       exchangeAuthorizationCode({ ...baseInput, fetchImpl }),
-    ).rejects.toThrow(/access_token/);
+    ).rejects.toThrow("The upstream service returned an invalid protocol response.");
   });
 
   it("rejects 2xx responses missing token_type", async () => {
@@ -192,7 +175,7 @@ describe("exchangeAuthorizationCode", () => {
     );
     await expect(
       exchangeAuthorizationCode({ ...baseInput, fetchImpl }),
-    ).rejects.toThrow(/token_type/);
+    ).rejects.toThrow("The upstream service returned an invalid protocol response.");
   });
 
   it("rejects when client_secret_basic is selected without a secret", async () => {
@@ -205,8 +188,39 @@ describe("exchangeAuthorizationCode", () => {
         authMethod: "client_secret_basic",
         fetchImpl,
       }),
-    ).rejects.toThrow(/client_secret/);
+    ).rejects.toThrow("The OAuth client configuration is incomplete.");
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("caps token POST time at 10 seconds and uses the shorter deadline", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const fetchImpl = vi.fn<FetchImpl>(async () =>
+      jsonResponse(200, { access_token: "AT", token_type: "Bearer" }),
+    );
+    try {
+      await exchangeAuthorizationCode({
+        ...baseInput, deadlineAt: Date.now() + 60_000, fetchImpl,
+      });
+      expect(timeout).toHaveBeenLastCalledWith(10_000);
+      expect(fetchImpl.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+      await exchangeAuthorizationCode({
+        ...baseInput, deadlineAt: Date.now() - 1, fetchImpl,
+      });
+      expect(timeout).toHaveBeenLastCalledWith(1);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("maps an aborted POST to a fixed timeout without retaining fetch error", async () => {
+    const fetchImpl = vi.fn<FetchImpl>().mockRejectedValue(
+      new DOMException("secret-failure-sentinel", "TimeoutError"),
+    );
+    const error = await exchangeAuthorizationCode({ ...baseInput, fetchImpl })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(UpstreamTokenError);
+    expect((error as UpstreamTokenError).failureCode).toBe("timeout");
+    expect(JSON.stringify(error)).not.toContain("secret-failure-sentinel");
   });
 });
 
@@ -295,7 +309,7 @@ describe("refreshAccessToken", () => {
     }).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(UpstreamTokenError);
-    expect((err as UpstreamTokenError).oauthError?.error).toBe("invalid_grant");
+    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe("invalid_grant");
   });
 });
 
@@ -385,7 +399,7 @@ describe("discoverAuthorizationServerMetadata", () => {
         "https://api.example.com/mcp",
         fetchImpl,
       ),
-    ).rejects.toThrow(/not JSON|not a JSON/i);
+    ).rejects.toThrow("The upstream service returned an invalid protocol response.");
   });
 
   it("THROWS on 2xx with a JSON primitive (not an object)", async () => {
@@ -395,7 +409,7 @@ describe("discoverAuthorizationServerMetadata", () => {
         "https://api.example.com/mcp",
         fetchImpl,
       ),
-    ).rejects.toThrow(/JSON object/i);
+    ).rejects.toThrow("The upstream service returned an invalid protocol response.");
   });
 });
 

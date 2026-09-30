@@ -10,10 +10,7 @@ import logger from "@/utils/logger";
 import { oauthSessionsRepository } from "../../db/repositories";
 import { tryRefreshUpstreamTokens } from "../oauth-upstream/refresh-on-401";
 import { recoverFromPostAuthRace } from "../oauth-upstream/retry-post-auth";
-import {
-  isUpstreamUnauthorizedError,
-  redactToken,
-} from "../oauth-upstream/token-exchange";
+import { isUpstreamUnauthorizedError } from "../oauth-upstream/token-exchange";
 import { ProcessManagedStdioTransport } from "../stdio-transport/process-managed-transport";
 import { metamcpLogStore } from "./log-store";
 import { serverErrorTracker } from "./server-error-tracker";
@@ -209,9 +206,7 @@ export async function refreshIfExpiringSoon(
   }
 
   logger.info(
-    `[oauth] access_token for ${serverParams.name} (${serverParams.uuid}) ` +
-      `expires within ${EXPIRY_REFRESH_BUFFER_MS}ms; refreshing proactively ` +
-      `before connecting`,
+    `[oauth] access token expiring; proactive refresh — server=${serverParams.uuid}`,
   );
 
   // A refresh failure must NOT block the connection attempt — proceed with
@@ -237,25 +232,15 @@ export async function refreshIfExpiringSoon(
             ? refresh.tokens.refresh_token
             : undefined,
       };
-      logger.info(
-        `[oauth] proactive refresh succeeded for ${serverParams.name} ` +
-          `(${serverParams.uuid}); access_token=${redactToken(
-            refresh.tokens.access_token,
-          )}`,
-      );
+      logger.info(`[oauth] proactive refresh succeeded — server=${serverParams.uuid}`);
     } else {
       logger.warn(
-        `[oauth] proactive refresh did not update tokens for ${serverParams.name} ` +
-          `(${serverParams.uuid}): ${refresh.status}${
-            refresh.error ? ` (${refresh.error})` : ""
-          }`,
+        `[oauth] proactive refresh did not update tokens — server=${serverParams.uuid} ` +
+          `status=${refresh.status}${refresh.error ? ` error=${refresh.error}` : ""}`,
       );
     }
-  } catch (error) {
-    logger.error(
-      `[oauth] proactive refresh threw for ${serverParams.name} (${serverParams.uuid}):`,
-      error,
-    );
+  } catch {
+    logger.error(`[oauth] proactive refresh threw — server=${serverParams.uuid}`);
   }
 }
 
@@ -392,10 +377,9 @@ export const connectMetaMcpClient = async (
           console.log(
             `Cleaned up transport for failed connection to ${serverParams.name} (${serverParams.uuid})`,
           );
-        } catch (cleanupError) {
+        } catch {
           console.error(
-            `Error cleaning up transport for ${serverParams.name} (${serverParams.uuid}):`,
-            cleanupError,
+            `Error cleaning up transport for server ${serverParams.uuid}`,
           );
         }
       }
@@ -419,7 +403,6 @@ export const connectMetaMcpClient = async (
         "client",
         "error",
         `Error connecting to MetaMCP client (attempt ${count + 1}/${maxAttempts})`,
-        error,
       );
 
       const isHttpServer =
@@ -490,22 +473,17 @@ export const connectMetaMcpClient = async (
                   : undefined,
             };
             logger.info(
-              `[oauth] upstream 401 refreshed for ${serverParams.name} (${serverParams.uuid}); retrying connect`,
+              `[oauth] upstream 401 refreshed; retrying — server=${serverParams.uuid}`,
             );
             // Refresh is the recovery, not a backoff-worthy failure.
             continue;
           }
           logger.warn(
-            `[oauth] upstream 401 refresh did not recover ${serverParams.name} ` +
-              `(${serverParams.uuid}): ${refresh.status}${
-                refresh.error ? ` (${refresh.error})` : ""
-              }`,
+            `[oauth] upstream 401 refresh did not recover — server=${serverParams.uuid} ` +
+              `status=${refresh.status}${refresh.error ? ` error=${refresh.error}` : ""}`,
           );
-        } catch (refreshError) {
-          logger.error(
-            `[oauth] upstream 401 refresh threw for ${serverParams.name} (${serverParams.uuid}):`,
-            refreshError,
-          );
+        } catch {
+          logger.error(`[oauth] upstream 401 refresh threw — server=${serverParams.uuid}`);
         }
       }
 
@@ -549,28 +527,23 @@ export const connectMetaMcpClient = async (
             tokensIssuedAt: tokensRecentlyTouchedAt,
           });
           if (recovery.kind === "succeeded") {
-            logger.info(
-              `[oauth] post-auth race recovered for ${serverParams.name} (${serverParams.uuid})`,
-            );
+            logger.info(`[oauth] post-auth race recovered — server=${serverParams.uuid}`);
             // recovery.value is undefined only when attemptConnect saw
             // the server flip to ERROR state mid-retry; treat as terminal.
             return recovery.value ?? undefined;
           }
           if (recovery.kind === "exhausted") {
             logger.warn(
-              `[oauth] post-auth race recovery exhausted for ${serverParams.name} ` +
-                `(${serverParams.uuid}) after ${recovery.attempts} retries`,
+              `[oauth] post-auth race recovery exhausted — server=${serverParams.uuid} ` +
+                `attempts=${recovery.attempts}`,
             );
             // Fall through to count++ — the outer loop's longer backoff
             // gives the upstream more time before we surrender entirely.
           }
           // recovery.kind === "skipped" → out-of-window or non-retryable;
           // no log line here, fall through to the normal retry path.
-        } catch (recoveryError) {
-          logger.error(
-            `[oauth] post-auth race recovery threw for ${serverParams.name} (${serverParams.uuid}):`,
-            recoveryError,
-          );
+        } catch {
+          logger.error(`[oauth] post-auth race recovery threw — server=${serverParams.uuid}`);
         }
       }
 

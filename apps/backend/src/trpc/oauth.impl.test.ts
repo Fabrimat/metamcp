@@ -418,10 +418,55 @@ describe("persisted OAuth protocol context", () => {
       expect(session.expected_state).not.toBe(state);
       throw new TypeError("network unavailable");
     });
-    await expect(
-      oauthImplementations.exchangeToken({ code: "C", state }, "user-a"),
-    ).rejects.toThrow("network unavailable");
+    expect(
+      await oauthImplementations.exchangeToken({ code: "C", state }, "user-a"),
+    ).toEqual({
+      success: false,
+      error: "temporary_upstream_failure",
+      error_description: "The upstream service is temporarily unavailable.",
+      upstream_status: 0,
+    });
     expect(session.expected_state).toBe(state);
+  });
+
+  it("keeps request and provider sentinels out of every OAuth logger argument", async () => {
+    const { oauthImplementations, session, fetchSpy } = await setup();
+    const logger = (await import("../utils/logger")).default;
+    const sentinels = [
+      "access-token-sentinel", "refresh-token-sentinel", "client-secret-sentinel",
+      "authorization-header-sentinel", "raw-html-sentinel",
+      "provider-description-sentinel", "raw-error-object-sentinel",
+      "tool-arguments-sentinel",
+    ];
+    session.tokens.access_token = sentinels[0];
+    session.tokens.refresh_token = sentinels[1];
+    session.client_information.client_secret = sentinels[2];
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({
+      error: "temporarily_unavailable",
+      error_description: sentinels[5],
+      html: `<html>${sentinels[4]}</html>`,
+      tool_arguments: sentinels[7],
+    }), { status: 503, headers: { "x-request-id": sentinels[3] } }));
+    const first = await oauthImplementations.exchangeToken(
+      { code: sentinels[7], state }, "user-a",
+    );
+    expect(first).toMatchObject({
+      success: false,
+      error: "temporarily_unavailable",
+      error_description: "The upstream service is temporarily unavailable.",
+    });
+    fetchSpy.mockRejectedValueOnce(new Error(sentinels[6]));
+    const second = await oauthImplementations.exchangeToken(
+      { code: sentinels[7], state }, "user-a",
+    );
+    expect(second).toMatchObject({ success: false, error: "temporary_upstream_failure" });
+    const logged = JSON.stringify([
+      ...vi.mocked(logger.info).mock.calls,
+      ...vi.mocked(logger.warn).mock.calls,
+      ...vi.mocked(logger.error).mock.calls,
+    ]);
+    expect(logged.length).toBeGreaterThan(2);
+    for (const sentinel of sentinels) expect(logged).not.toContain(sentinel);
   });
 
   it.each([
@@ -442,7 +487,12 @@ describe("persisted OAuth protocol context", () => {
           { code: "C", state },
           "user-a",
         ),
-      ).toMatchObject({ success: false, error });
+      ).toMatchObject({
+        success: false,
+        error: ["slow_down", "request_timeout"].includes(error)
+          ? "unknown_oauth_error"
+          : error,
+      });
       expect(session.expected_state).toBe(remaining);
     },
   );
@@ -472,13 +522,13 @@ describe("persisted OAuth protocol context", () => {
           { code: "C", state },
           "user-a",
         ),
-      ).toMatchObject({ success: false, error: "invalid_discovery_state" });
+      ).toMatchObject({ success: false, error: "invalid_configuration" });
       expect(
         await oauthImplementations.refreshToken(
           { mcp_server_uuid: serverUuid },
           "user-a",
         ),
-      ).toMatchObject({ success: false, error: "invalid_discovery_state" });
+      ).toMatchObject({ success: false, error: "invalid_configuration" });
       expect(fetchSpy).not.toHaveBeenCalled();
     },
   );
@@ -911,9 +961,10 @@ describe("oauthImplementations.exchangeToken", () => {
     expect(result).toEqual({
       success: false,
       error: "invalid_grant",
-      error_description: "authentication failure",
+      error_description: "Authorization must be renewed.",
       upstream_status: 400,
     });
+    expect(JSON.stringify(result)).not.toContain("authentication failure");
     expect(upsert).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
   });
