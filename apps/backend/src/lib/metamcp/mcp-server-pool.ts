@@ -9,7 +9,11 @@ import {
 } from "../oauth-upstream/credential-manager";
 import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
 import { OAuthExecutionError } from "../oauth-upstream/oauth-errors";
-import { ConnectedClient, connectMetaMcpClient } from "./client";
+import {
+  ConnectedClient,
+  type ConnectionReservation,
+  connectMetaMcpClient,
+} from "./client";
 import { serverRequiresForwardedHeaders } from "./header-forwarding";
 import { metamcpLogStore } from "./log-store";
 import { serverErrorTracker } from "./server-error-tracker";
@@ -77,6 +81,10 @@ export class McpServerPool {
   // Monotonic per-principal watermark fences connections finishing out of order.
   private credentialGenerations: Record<string, number> = {};
   private credentialInvalidations = new Map<string, Promise<void>>();
+  private connectionReservations = new WeakMap<
+    ConnectedClient,
+    ConnectionReservation
+  >();
 
   // Session cleanup timer
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -201,7 +209,10 @@ export class McpServerPool {
     for (const [sessionId, sessionServers] of Object.entries(
       this.activeSessions,
     )) {
-      if (sessionServers[cacheKey]) {
+      if (
+        sessionServers[cacheKey] &&
+        this.isConnectionAvailable(sessionServers[cacheKey])
+      ) {
         const timestamp = this.sessionTimestamps[sessionId] || Infinity;
         if (timestamp < oldestTimestamp) {
           oldestTimestamp = timestamp;
@@ -282,7 +293,10 @@ export class McpServerPool {
     this.serverParamsCache[cacheKey] = params;
 
     // Check if we already have an active session for this sessionId and server
-    if (this.activeSessions[sessionId]?.[cacheKey]) {
+    if (
+      this.activeSessions[sessionId]?.[cacheKey] &&
+      this.isConnectionAvailable(this.activeSessions[sessionId][cacheKey])
+    ) {
       // Touch timestamp on every access so SESSION_LIFETIME acts as idle timeout, not hard TTL
       this.sessionTimestamps[sessionId] = Date.now();
       return this.activeSessions[sessionId][cacheKey];
@@ -300,7 +314,7 @@ export class McpServerPool {
     // need unique credentials forwarded to the backend MCP server.
     if (!serverRequiresForwardedHeaders(params)) {
       const idleClient = this.idleSessions[cacheKey];
-      if (idleClient) {
+      if (idleClient && this.isConnectionAvailable(idleClient)) {
         // Convert idle session to active session
         delete this.idleSessions[cacheKey];
         this.activeSessions[sessionId][cacheKey] = idleClient;
@@ -343,6 +357,25 @@ export class McpServerPool {
       prepared,
     );
     if (!newClient) {
+      // Creation has another async fence (also used by idle creation). A newer
+      // credential can win there after acquisition's own watermark check.
+      if (
+        prepared.tokenGeneration !== undefined &&
+        prepared.tokenGeneration < (this.credentialGenerations[cacheKey] ?? 0)
+      ) {
+        if (Date.now() >= deadlineAt) throw new OAuthExecutionError("timeout");
+        return this.getCredentialAwareSession(
+          sessionId,
+          serverUuid,
+          params,
+          namespaceUuid,
+          deadlineAt,
+        );
+      }
+      return undefined;
+    }
+    if (!this.isConnectionAvailable(newClient)) {
+      await newClient.cleanup();
       return undefined;
     }
 
@@ -376,7 +409,10 @@ export class McpServerPool {
     // Re-check after the async gap: a concurrent getSession() call for the same
     // (sessionId, serverUuid) pair may have stored a connection while we were awaiting
     // createNewConnection(). If so, discard ours to avoid leaking the spawned process.
-    if (this.activeSessions[sessionId]?.[cacheKey]) {
+    if (
+      this.activeSessions[sessionId]?.[cacheKey] &&
+      this.isConnectionAvailable(this.activeSessions[sessionId][cacheKey])
+    ) {
       newClient.cleanup().catch((error) => {
         logger.error(
           `Error cleaning up duplicate connection for server ${params.uuid}:`,
@@ -453,16 +489,18 @@ export class McpServerPool {
 
     // Register the reservation before the handshake: terminal invalidation
     // during initialize also fences the transport when it finishes later.
-    let invalidated = false;
-    const reservation: { client?: ConnectedClient } = {};
+    const reservation: ConnectionReservation & { client?: ConnectedClient } = {
+      cancelled: false,
+    };
     const unregister =
       params.type !== "STDIO" && prepared.credentialUuid
         ? credentialTransportRegistry.register(
             prepared.credentialUuid,
             crypto.randomUUID(),
             async () => {
-              invalidated = true;
+              reservation.cancelled = true;
               if (reservation.client) await reservation.client.cleanup();
+              else await reservation.close?.();
             },
           )
         : () => {};
@@ -504,6 +542,7 @@ export class McpServerPool {
           }
         },
         prepared,
+        reservation,
       );
     } catch (error) {
       unregister();
@@ -517,20 +556,26 @@ export class McpServerPool {
     if (params.type === "STDIO") return connectedClient;
     const ownedClient = connectedClient;
     reservation.client = ownedClient;
+    this.connectionReservations.set(ownedClient, reservation);
     const cleanup = connectedClient.cleanup.bind(connectedClient);
     let closing: Promise<void> | undefined;
     connectedClient.cleanup = () => {
       if (!closing) {
+        reservation.cancelled = true;
         this.detachClient(ownedClient);
         closing = Promise.resolve().then(cleanup).finally(unregister);
       }
       return closing;
     };
-    if (invalidated) {
+    if (reservation.cancelled) {
       await connectedClient.cleanup();
       return undefined;
     }
     return connectedClient;
+  }
+
+  private isConnectionAvailable(client: ConnectedClient): boolean {
+    return !this.connectionReservations.get(client)?.cancelled;
   }
 
   private detachClient(client: ConnectedClient): void {
@@ -629,6 +674,7 @@ export class McpServerPool {
         if (
           !this.idleSessions[cacheKey] &&
           currentGeneration === generation &&
+          this.isConnectionAvailable(newClient) &&
           !this.isStaleCredential(cacheKey, newClient)
         ) {
           this.idleSessions[cacheKey] = newClient;
@@ -695,6 +741,7 @@ export class McpServerPool {
           newClient &&
           !this.idleSessions[cacheKey] &&
           currentGeneration === generation &&
+          this.isConnectionAvailable(newClient) &&
           !this.isStaleCredential(cacheKey, newClient)
         ) {
           this.idleSessions[cacheKey] = newClient;
@@ -782,6 +829,10 @@ export class McpServerPool {
 
     // Try to recycle each connection back to idle pool
     for (const [cacheKey, client] of Object.entries(activeSession)) {
+      if (!this.isConnectionAvailable(client)) {
+        await client.cleanup();
+        continue;
+      }
       const serverUuid = serverUuidFromConnectionKey(cacheKey);
       // A connection at the cap may be shared by several sessions. Another
       // session still using it owns its lifecycle until the final reference.

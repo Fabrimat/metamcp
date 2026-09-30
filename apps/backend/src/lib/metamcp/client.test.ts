@@ -10,6 +10,9 @@ vi.mock("@/utils/logger", () => ({
 vi.mock("../../db/index", () => ({ db: {}, pool: {} }));
 
 const { prepare } = vi.hoisted(() => ({ prepare: vi.fn() }));
+const { transportClose } = vi.hoisted(() => ({
+  transportClose: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock("../oauth-upstream/credential-manager", () => ({
   credentialManager: { prepare },
 }));
@@ -38,7 +41,9 @@ vi.mock("@modelcontextprotocol/sdk/client/streamableHttp.js", () => {
       this.opts = opts;
       StreamableHTTPClientTransport.instances.push(this);
     }
-    async close() {}
+    async close() {
+      await transportClose();
+    }
   }
   return { StreamableHTTPClientTransport };
 });
@@ -74,6 +79,7 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => {
 
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
+import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
 import { connectMetaMcpClient } from "./client";
 import { McpServerPool } from "./mcp-server-pool";
 
@@ -175,6 +181,49 @@ describe("canonical HTTP client preparation", () => {
     );
     expect(MockStreamableHTTPClientTransport.instances).toHaveLength(0);
   });
+  it.each(["resolve", "reject"] as const)(
+    "terminal invalidation closes a pending transport immediately and suppresses late %s and retry",
+    async (outcome) => {
+      const pool = makePool();
+      const params = makeServer({ oauth_user_id: "user-a" });
+      prepare.mockResolvedValue({
+        params,
+        credentialUuid: "credential-pending",
+        tokenGeneration: 7,
+        authorizationState: "AUTHORIZED",
+      });
+      transportClose.mockClear();
+      let finish!: () => void;
+      let started!: () => void;
+      const connecting = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const handshake = new Promise<void>((resolve, reject) => {
+        finish = () =>
+          outcome === "resolve" ? resolve() : reject(new Error("HTTP 401"));
+      });
+      clientConnect.mockImplementationOnce(() => {
+        started();
+        return handshake;
+      });
+      try {
+        const acquisition = pool.getSession("same", params.uuid, params);
+        await connecting;
+        await credentialTransportRegistry.invalidate("credential-pending");
+        // This assertion runs while the handshake promise is still unresolved.
+        expect(transportClose).toHaveBeenCalledTimes(1);
+        finish();
+        await expect(acquisition).resolves.toBeUndefined();
+        expect(clientConnect).toHaveBeenCalledTimes(1);
+        expect(prepare).toHaveBeenCalledTimes(1);
+        expect(transportClose).toHaveBeenCalledTimes(1);
+        expect(pool.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+      } finally {
+        finish();
+        await pool.cleanupAll();
+      }
+    },
+  );
 });
 
 describe("connectMetaMcpClient — reactive 401-refresh cascade", () => {

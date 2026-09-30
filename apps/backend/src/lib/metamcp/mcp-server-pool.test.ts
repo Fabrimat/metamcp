@@ -165,6 +165,98 @@ describe("McpServerPool canonical generations", () => {
       "terminal",
     );
   });
+  it.each(["active", "idle", "background"] as const)(
+    "does not publish a closed %s client when invalidation follows handshake resolution in the same turn",
+    async (mode) => {
+      const p = pool();
+      const late = client(7);
+      const rawClose = late.cleanup;
+      let finish!: (value: ConnectedClient) => void;
+      let started!: () => void;
+      const connecting = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const handshake = new Promise<ConnectedClient>((resolve) => {
+        finish = resolve;
+      });
+      prepare.mockResolvedValue(prepared(7));
+      vi.mocked(connectMetaMcpClient).mockImplementation(() => {
+        started();
+        return handshake;
+      });
+      let acquisition: Promise<unknown>;
+      if (mode === "active")
+        acquisition = p.getSession("same", params.uuid, params);
+      else if (mode === "idle")
+        acquisition = p.ensureIdleSessions({ [params.uuid]: params });
+      else {
+        const state = p as unknown as {
+          createIdleSessionAsync: (
+            uuid: string,
+            params: ServerParameters,
+          ) => void;
+        };
+        vi.mocked(state.createIdleSessionAsync).mockRestore();
+        state.createIdleSessionAsync(params.uuid, params);
+        acquisition = connecting;
+      }
+      await connecting;
+      finish(late);
+      await credentialTransportRegistry.invalidate("credential-a");
+      const result = await acquisition;
+      if (mode === "active") expect(result).toBeUndefined();
+      await vi.waitFor(() => expect(rawClose).toHaveBeenCalledTimes(1));
+      expect(p.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+    },
+  );
+  it("retries canonical acquisition when generation seven wins during the second invalidation await", async () => {
+    const p = pool();
+    const current = client(7);
+    let release!: () => void;
+    let entered!: () => void;
+    const secondInvalidation = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const invalidate = p.invalidateCredentialConnections.bind(p);
+    let sixCalls = 0;
+    vi.spyOn(p, "invalidateCredentialConnections").mockImplementation(
+      async (...args) => {
+        await invalidate(...args);
+        if (args[2] === 6 && ++sixCalls === 2) {
+          entered();
+          await gate;
+        }
+      },
+    );
+    prepare.mockResolvedValueOnce(prepared(6)).mockResolvedValue(prepared(7));
+    vi.mocked(connectMetaMcpClient).mockResolvedValue(current);
+    const deadlineAt = Date.now() + 1000;
+    const first = p.getCredentialAwareSession(
+      "same",
+      params.uuid,
+      params,
+      undefined,
+      deadlineAt,
+    );
+    await secondInvalidation;
+    expect(
+      await p.getCredentialAwareSession(
+        "same",
+        params.uuid,
+        params,
+        undefined,
+        deadlineAt,
+      ),
+    ).toBe(current);
+    release();
+    await expect(first).resolves.toBe(current);
+    expect(
+      prepare.mock.calls.every(([input]) => input.deadlineAt === deadlineAt),
+    ).toBe(true);
+  });
   it("rechecks a prepared generation overtaken while old transports are closing", async () => {
     const p = pool();
     const old = client(5);

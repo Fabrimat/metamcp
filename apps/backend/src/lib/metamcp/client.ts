@@ -38,6 +38,12 @@ export interface ConnectedClient {
   onProcessCrash?: (exitCode: number | null, signal: string | null) => void;
 }
 
+/** Shared with the pool before any handshake can start. */
+export interface ConnectionReservation {
+  cancelled: boolean;
+  close?: () => Promise<void>;
+}
+
 /**
  * Transforms localhost URLs to use host.docker.internal when running inside Docker
  */
@@ -179,6 +185,7 @@ export const connectMetaMcpClient = async (
   serverParams: ServerParameters,
   onProcessCrash?: (exitCode: number | null, signal: string | null) => void,
   preparedCredential?: PreparedCredential,
+  reservation?: ConnectionReservation,
 ): Promise<ConnectedClient | undefined> => {
   const waitFor = 5000;
   // Pool acquisition can supply the preparation it just performed. Direct
@@ -221,8 +228,10 @@ export const connectMetaMcpClient = async (
   const attemptConnect = async (): Promise<ConnectedClient | undefined> => {
     let transport: Transport | undefined;
     let client: Client | undefined;
+    let cleanupAttempt: (() => Promise<void>) | undefined;
 
     try {
+      if (reservation?.cancelled) return undefined;
       // Remember whether this server was previously flagged ERROR. We used to
       // return early here, which turned ERROR into a one-way trapdoor: a server
       // that had since recovered could never reconnect, so it could never clear
@@ -232,6 +241,7 @@ export const connectMetaMcpClient = async (
       const wasInErrorState = await serverErrorTracker.isServerInErrorState(
         serverParams.uuid,
       );
+      if (reservation?.cancelled) return undefined;
 
       const result = createMetaMcpClient(serverParams);
       client = result.client;
@@ -240,6 +250,21 @@ export const connectMetaMcpClient = async (
       if (!client || !transport) {
         return undefined;
       }
+
+      const connectedTransport = transport;
+      const connectedClient = client;
+      let closing: Promise<void> | undefined;
+      if (serverParams.type !== "STDIO") {
+        cleanupAttempt = () => {
+          closing ??= Promise.resolve()
+            .then(() => connectedTransport.close())
+            .finally(() => connectedClient.close());
+          return closing;
+        };
+      }
+      // Publish real cleanup before awaiting initialize. Registry invalidation
+      // can now close this transport without waiting for the handshake promise.
+      if (reservation) reservation.close = cleanupAttempt;
 
       // Set up process crash detection for STDIO transports BEFORE connecting
       if (transport instanceof ProcessManagedStdioTransport) {
@@ -271,6 +296,10 @@ export const connectMetaMcpClient = async (
       }
 
       await client.connect(transport);
+      if (reservation?.cancelled) {
+        await cleanupAttempt?.();
+        return undefined;
+      }
       metamcpLogStore.addLog(
         serverParams.name,
         "info",
@@ -285,18 +314,21 @@ export const connectMetaMcpClient = async (
         );
         await serverErrorTracker.resetServerErrorState(serverParams.uuid);
       }
-
-      const connectedTransport = transport;
-      const connectedClient = client;
+      if (reservation?.cancelled) {
+        await cleanupAttempt?.();
+        return undefined;
+      }
       return {
         client: connectedClient,
         credentialUuid: prepared.credentialUuid,
         tokenGeneration: prepared.tokenGeneration,
         oauthUserId: serverParams.oauth_user_id,
-        cleanup: async () => {
-          await connectedTransport.close();
-          await connectedClient.close();
-        },
+        cleanup:
+          cleanupAttempt ??
+          (async () => {
+            await connectedTransport.close();
+            await connectedClient.close();
+          }),
         onProcessCrash: (exitCode, signal) => {
           logger.warn(
             `Process crash detected for server ${serverParams.name} (${serverParams.uuid}): code=${exitCode}, signal=${signal}`,
@@ -311,7 +343,10 @@ export const connectMetaMcpClient = async (
       // does not leave orphaned resources behind. Rethrow so the caller
       // can decide whether to recover (fast retry / 401 refresh) or
       // surface the failure.
-      if (transport) {
+      if (cleanupAttempt) {
+        // Preserve the original handshake error if best-effort cleanup fails.
+        await cleanupAttempt().catch(() => {});
+      } else if (transport) {
         try {
           await transport.close();
           console.log(
@@ -323,22 +358,24 @@ export const connectMetaMcpClient = async (
           );
         }
       }
-      if (client) {
+      if (!cleanupAttempt && client) {
         try {
           await client.close();
         } catch (_cleanupError) {
           // Client may not be fully initialized, ignore
         }
       }
+      if (reservation?.cancelled) return undefined;
       throw error;
     }
   };
 
-  while (retry) {
+  while (retry && !reservation?.cancelled) {
     try {
       const connected = await attemptConnect();
       return connected;
     } catch (error) {
+      if (reservation?.cancelled) return undefined;
       metamcpLogStore.addLog(
         "client",
         "error",
