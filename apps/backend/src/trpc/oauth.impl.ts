@@ -85,7 +85,11 @@ function valueAsRecord(value: unknown): Record<string, unknown> | null {
 function upstreamErrorResponse(error: UpstreamTokenError) {
   return {
     success: false as const,
-    error: error.diagnostic.oauthCode ?? error.failureCode,
+    error:
+      error.failureCode === "temporary_upstream_failure" ||
+      error.failureCode === "timeout"
+        ? error.failureCode
+        : (error.diagnostic.oauthCode ?? error.failureCode),
     error_description: error.message,
     upstream_status: error.diagnostic.httpStatus ?? 0,
   };

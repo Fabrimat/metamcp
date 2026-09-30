@@ -430,54 +430,122 @@ describe("persisted OAuth protocol context", () => {
   });
 
   it("keeps request and provider sentinels out of every OAuth logger argument", async () => {
-    const { oauthImplementations, session, fetchSpy } = await setup();
+    const { oauthImplementations, oauthSessionsRepository, session, fetchSpy } =
+      await setup();
     const logger = (await import("../utils/logger")).default;
+    const accessToken = "access-token-sentinel";
+    const refreshToken = "refresh-token-sentinel";
+    const clientSecret = "client-secret-sentinel";
+    const authorizationHeader =
+      `Basic ${Buffer.from(`client:${clientSecret}`).toString("base64")}`;
+    const rawHtml = "raw-html-sentinel";
+    const providerDescription = "provider-description-sentinel";
+    const rawError = "raw-error-object-sentinel";
+    const toolArguments = "tool-arguments-sentinel";
     const sentinels = [
-      "access-token-sentinel", "refresh-token-sentinel", "client-secret-sentinel",
-      "authorization-header-sentinel", "raw-html-sentinel",
-      "provider-description-sentinel", "raw-error-object-sentinel",
-      "tool-arguments-sentinel",
+      accessToken, refreshToken, clientSecret, authorizationHeader,
+      rawHtml, providerDescription, rawError, toolArguments,
     ];
-    session.tokens.access_token = sentinels[0];
-    session.tokens.refresh_token = sentinels[1];
-    session.client_information.client_secret = sentinels[2];
-    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({
-      error: "temporarily_unavailable",
-      error_description: sentinels[5],
-      html: `<html>${sentinels[4]}</html>`,
-      tool_arguments: sentinels[7],
-    }), { status: 503, headers: { "x-request-id": sentinels[3] } }));
-    const first = await oauthImplementations.exchangeToken(
-      { code: sentinels[7], state }, "user-a",
+    session.client_information.client_secret = clientSecret;
+    fetchSpy.mockImplementationOnce(async (_url, init) => {
+      expect(new Headers(init?.headers).get("Authorization")).toBe(
+        authorizationHeader,
+      );
+      expect((init?.body as URLSearchParams).get("code")).toBe(toolArguments);
+      return jsonResponse(200, {
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        token_type: "Bearer",
+      });
+    });
+    const success = await oauthImplementations.exchangeToken(
+      { code: toolArguments, state }, "user-a",
     );
-    expect(first).toMatchObject({
-      success: false,
+    expect(success).toMatchObject({ success: true });
+    expect(oauthSessionsRepository.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tokens: expect.objectContaining({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+        }),
+      }),
+    );
+    session.expected_state = state;
+    fetchSpy.mockResolvedValueOnce(jsonResponse(503, {
       error: "temporarily_unavailable",
+      error_description: providerDescription,
+      html: `<html>${rawHtml}</html>`,
+      tool_arguments: toolArguments,
+    }));
+    const providerFailure = await oauthImplementations.exchangeToken(
+      { code: toolArguments, state }, "user-a",
+    );
+    expect(providerFailure).toMatchObject({
+      success: false,
+      error: "temporary_upstream_failure",
       error_description: "The upstream service is temporarily unavailable.",
     });
-    fetchSpy.mockRejectedValueOnce(new Error(sentinels[6]));
-    const second = await oauthImplementations.exchangeToken(
-      { code: sentinels[7], state }, "user-a",
+    fetchSpy.mockResolvedValueOnce(
+      new Response(`<html>${rawHtml}</html>`, { status: 502 }),
     );
-    expect(second).toMatchObject({ success: false, error: "temporary_upstream_failure" });
+    const htmlFailure = await oauthImplementations.exchangeToken(
+      { code: toolArguments, state }, "user-a",
+    );
+    expect(htmlFailure).toMatchObject({
+      success: false,
+      error: "temporary_upstream_failure",
+    });
+    const thrown = new Error(rawError);
+    Object.assign(thrown, { headers: { Authorization: authorizationHeader } });
+    fetchSpy.mockRejectedValueOnce(thrown);
+    const networkFailure = await oauthImplementations.exchangeToken(
+      { code: toolArguments, state }, "user-a",
+    );
+    expect(networkFailure).toMatchObject({
+      success: false,
+      error: "temporary_upstream_failure",
+    });
     const logged = JSON.stringify([
       ...vi.mocked(logger.info).mock.calls,
       ...vi.mocked(logger.warn).mock.calls,
       ...vi.mocked(logger.error).mock.calls,
     ]);
-    expect(logged.length).toBeGreaterThan(2);
-    for (const sentinel of sentinels) expect(logged).not.toContain(sentinel);
+    expect(vi.mocked(logger.info)).toHaveBeenCalled();
+    expect(vi.mocked(logger.warn)).toHaveBeenCalled();
+    for (const output of [success, providerFailure, htmlFailure, networkFailure, logged]) {
+      const serialized = JSON.stringify(output);
+      for (const sentinel of sentinels) {
+        expect(serialized).not.toContain(sentinel);
+      }
+    }
   });
 
+  it.each([429, 503])(
+    "returns a retryable local code for HTTP %s even when the body says invalid_grant",
+    async (status) => {
+      const { oauthImplementations, session, fetchSpy } = await setup();
+      fetchSpy.mockResolvedValueOnce(jsonResponse(status, { error: "invalid_grant" }));
+      expect(
+        await oauthImplementations.exchangeToken({ code: "C", state }, "user-a"),
+      ).toEqual({
+        success: false,
+        error: "temporary_upstream_failure",
+        error_description: "The upstream service is temporarily unavailable.",
+        upstream_status: status,
+      });
+      expect(session.expected_state).toBe(state);
+    },
+  );
+
   it.each([
-    [400, "invalid_grant", null],
-    [400, "invalid_client", null],
-    [503, "temporarily_unavailable", state],
-    [429, "slow_down", state],
-    [408, "request_timeout", state],
+    [400, "invalid_grant", null, "invalid_grant"],
+    [400, "invalid_client", null, "invalid_client"],
+    [503, "temporarily_unavailable", state, "temporary_upstream_failure"],
+    [429, "slow_down", state, "temporary_upstream_failure"],
+    [408, "request_timeout", state, "timeout"],
   ])(
     "handles terminal versus retryable upstream failure %s %s",
-    async (status, error, remaining) => {
+    async (status, error, remaining, expectedError) => {
       const { oauthImplementations, session, fetchSpy } = await setup();
       fetchSpy.mockResolvedValue(
         new Response(JSON.stringify({ error }), { status }),
@@ -489,9 +557,7 @@ describe("persisted OAuth protocol context", () => {
         ),
       ).toMatchObject({
         success: false,
-        error: ["slow_down", "request_timeout"].includes(error)
-          ? "unknown_oauth_error"
-          : error,
+        error: expectedError,
       });
       expect(session.expected_state).toBe(remaining);
     },

@@ -484,4 +484,47 @@ describe("tryRefreshUpstreamTokens", () => {
     expect(result.upstreamStatus).toBe(400);
     expect(upsert).not.toHaveBeenCalled();
   });
+
+  it.each([429, 503])(
+    "returns a retryable local code for HTTP %s even when the body says invalid_grant",
+    async (status) => {
+      const { tryRefreshUpstreamTokens, findByMcpServerAndUser, upsert } =
+        await loadModule();
+      findByMcpServerAndUser.mockResolvedValue({
+        mcp_server_uuid: SERVER.uuid,
+        client_information: {
+          client_id: "client",
+          token_endpoint: "https://auth.example.com/token",
+        },
+        tokens: {
+          access_token: "OLD",
+          token_type: "Bearer",
+          refresh_token: "RT",
+        },
+        discovery_state: {
+          authorizationServerUrl: "https://auth.example.com",
+          authorizationServerMetadata: {
+            issuer: "https://auth.example.com",
+            authorization_endpoint: "https://auth.example.com/authorize",
+            token_endpoint: "https://auth.example.com/token",
+            response_types_supported: ["code"],
+          },
+          resourceMetadata: { resource: "https://api.example.com/mcp" },
+        },
+      });
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(jsonResponse(status, { error: "invalid_grant" }));
+      expect(
+        await tryRefreshUpstreamTokens({ ...SERVER, oauth_user_id: USER_ID }),
+      ).toEqual({
+        status: "failed",
+        error: "temporary_upstream_failure",
+        errorDescription: "The upstream service is temporarily unavailable.",
+        upstreamStatus: status,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(upsert).not.toHaveBeenCalled();
+    },
+  );
 });

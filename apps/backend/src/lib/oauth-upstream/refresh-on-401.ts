@@ -169,7 +169,11 @@ async function doRefresh(
       );
       return {
         status: "failed",
-        error: error.diagnostic.oauthCode ?? error.failureCode,
+        error:
+          error.failureCode === "temporary_upstream_failure" ||
+          error.failureCode === "timeout"
+            ? error.failureCode
+            : (error.diagnostic.oauthCode ?? error.failureCode),
         errorDescription: error.message,
         upstreamStatus: error.diagnostic.httpStatus,
       };
