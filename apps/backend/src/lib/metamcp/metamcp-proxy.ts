@@ -13,6 +13,7 @@ import {
   ListResourcesResult,
   ListResourcesResultSchema,
   ListResourceTemplatesRequestSchema,
+  ListResourceTemplatesResult,
   ListResourceTemplatesResultSchema,
   ListToolsRequestSchema,
   ListToolsResult,
@@ -22,6 +23,7 @@ import {
   ResourceTemplate,
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
+import type { ServerParameters } from "@repo/zod-types";
 
 import logger from "@/utils/logger";
 
@@ -34,10 +36,8 @@ import {
   isExposedAdminToolName,
 } from "../admin-mcp/tools-registry";
 import { configService } from "../config.service";
-import { ConnectedClient } from "./client";
 import { getMcpServers } from "./fetch-metamcp";
 import { extractForwardedHeaders, mergeHeaders } from "./header-forwarding";
-import { requestWithSessionRecovery } from "./list-handler-recovery";
 import { mcpServerPool } from "./mcp-server-pool";
 import { createAuditCallToolMiddleware } from "./metamcp-middleware/audit-requests.functional";
 import {
@@ -56,10 +56,29 @@ import {
   createToolOverridesListToolsMiddleware,
   mapOverrideNameToOriginal,
 } from "./metamcp-middleware/tool-overrides.functional";
-import { isBackendSessionLostError } from "./session-error";
+import { executeMcpOperation } from "./operation-executor";
 import { parseToolName } from "./tool-name-parser";
 import { toolsSyncCache } from "./tools-sync-cache";
 import { sanitizeName } from "./utils";
+
+interface RoutedUpstream {
+  serverUuid: string;
+  params: ServerParameters;
+}
+
+async function operationOptions() {
+  const [resetTimeoutOnProgress, timeout, maxTotalTimeout] = await Promise.all([
+    configService.getMcpResetTimeoutOnProgress(),
+    configService.getMcpTimeout(),
+    configService.getMcpMaxTotalTimeout(),
+  ]);
+  const requestOptions: RequestOptions = {
+    resetTimeoutOnProgress,
+    timeout,
+    maxTotalTimeout,
+  };
+  return { requestOptions, deadlineAt: Date.now() + maxTotalTimeout };
+}
 
 /**
  * Filter out tools that are overrides of existing tools to prevent duplicates in database
@@ -118,10 +137,9 @@ export const createServer = async (
   clientRequestHeaders?: Record<string, string>,
   requestContext?: Pick<MetaMCPHandlerContext, "endpointName" | "auth">,
 ) => {
-  const toolToClient: Record<string, ConnectedClient> = {};
-  const toolToServerUuid: Record<string, string> = {};
-  const promptToClient: Record<string, ConnectedClient> = {};
-  const resourceToClient: Record<string, ConnectedClient> = {};
+  const toolRoutes: Record<string, RoutedUpstream> = {};
+  const promptRoutes: Record<string, RoutedUpstream> = {};
+  const resourceRoutes: Record<string, RoutedUpstream> = {};
 
   // Helper function to detect if a server is the same instance
   const isSameServerInstance = (
@@ -252,102 +270,47 @@ export const createServer = async (
             }
           : params;
 
-        const session = await mcpServerPool.getSession(
-          context.sessionId,
-          mcpServerUuid,
-          effectiveParams,
-          namespaceUuid,
-        );
-        if (!session) {
-          console.log(`[DEBUG-TOOLS] ❌ No session for: ${params.name}`);
-          // No pooled session and the pool couldn't create one — server is
-          // ERROR-gated, connection-capped, or unreachable. Error level: this
-          // server is silently missing from the namespace's tool surface
-          // until the pool recovers.
-          logger.error(
-            `tools/list: no session available for server ${params.name || mcpServerUuid} — excluded from namespace response (error state, connection cap, or backend unreachable)`,
-          );
-          failedServers.push(params.name || mcpServerUuid);
-          return;
-        }
-
-        // Now check for self-referencing using the actual MCP server name
-        const serverVersion = session.client.getServerVersion();
-        const actualServerName = serverVersion?.name || params.name || "";
-        const ourServerName = `metamcp-unified-${namespaceUuid}`;
-
-        if (actualServerName === ourServerName) {
-          logger.info(
-            `Skipping self-referencing MetaMCP server: "${actualServerName}"`,
-          );
-          return;
-        }
-
-        // Check basic self-reference patterns
-        if (isSameServerInstance(params, mcpServerUuid)) {
-          return;
-        }
-
-        // Mark this server as visited
-        visitedServers.add(mcpServerUuid);
-
-        const capabilities = session.client.getServerCapabilities();
-        if (!capabilities?.tools) return;
-
-        // Use name assigned by user, fallback to name from server
-        const serverName =
-          params.name || session.client.getServerVersion()?.name || "";
-
+        let serverName = params.name || "";
         try {
           const toolFetchStart = performance.now();
-
-          // Paginated tool discovery - load all pages automatically
-          const fetchAllToolPages = async (
-            active: ConnectedClient,
-          ): Promise<Tool[]> => {
-            const pages: Tool[] = [];
-            let cursor: string | undefined = undefined;
-            let hasMore = true;
-
-            while (hasMore) {
-              const result: ListToolsResult = await active.client.request(
-                {
-                  method: "tools/list",
-                  params: {
-                    cursor: cursor,
-                    _meta: request.params?._meta,
-                  },
-                },
-                ListToolsResultSchema,
-              );
-
-              if (result.tools && result.tools.length > 0) {
-                pages.push(...result.tools);
-              }
-
-              cursor = result.nextCursor;
-              hasMore = !!result.nextCursor;
-            }
-
-            return pages;
-          };
-
-          // Invalidate-and-retry-once on session-lost / transport-lost.
-          // Without it a dead pooled session is never evicted from here and
-          // the namespace serves 0 tools as "success" until a manual restart.
-          let activeSession = session;
-          const allServerTools = await requestWithSessionRecovery({
-            pool: mcpServerPool,
+          const { requestOptions, deadlineAt } = await operationOptions();
+          const allServerTools = await executeMcpOperation({
             sessionId: context.sessionId,
             serverUuid: mcpServerUuid,
-            params,
+            params: effectiveParams,
             namespaceUuid,
             operation: "tools/list",
-            serverName,
-            session,
-            attempt: fetchAllToolPages,
-            onFreshSession: (fresh) => {
-              activeSession = fresh;
+            retryOnTransportLoss: true,
+            deadlineAt,
+            attempt: async ({ client }) => {
+              const actualServerName =
+                client.getServerVersion()?.name || params.name || "";
+              if (
+                actualServerName === `metamcp-unified-${namespaceUuid}` ||
+                isSameServerInstance(params, mcpServerUuid) ||
+                !client.getServerCapabilities()?.tools
+              )
+                return [];
+              visitedServers.add(mcpServerUuid);
+              serverName = params.name || actualServerName;
+
+              // Pagination belongs to one attempt. A retry starts with no
+              // cursor and discards every page from the failed transport.
+              const pages: Tool[] = [];
+              let cursor: string | undefined;
+              do {
+                const result: ListToolsResult = await client.request(
+                  {
+                    method: "tools/list",
+                    params: { cursor, _meta: request.params?._meta },
+                  },
+                  ListToolsResultSchema,
+                  requestOptions,
+                );
+                pages.push(...result.tools);
+                cursor = result.nextCursor;
+              } while (cursor);
+              return pages;
             },
           });
 
@@ -398,8 +361,10 @@ export const createServer = async (
           // Use original tools for client response (middleware will be applied later)
           const toolsWithSource = allServerTools.map((tool) => {
             const toolName = `${sanitizeName(serverName)}__${tool.name}`;
-            toolToClient[toolName] = activeSession;
-            toolToServerUuid[toolName] = mcpServerUuid;
+            toolRoutes[toolName] = {
+              serverUuid: mcpServerUuid,
+              params: effectiveParams,
+            };
 
             return {
               ...tool,
@@ -446,197 +411,107 @@ export const createServer = async (
 
     const { serverName: serverPrefix, originalToolName } = parsed;
 
-    // Try to find the tool in pre-populated mappings first
-    let clientForTool = toolToClient[name];
-    let serverUuid = toolToServerUuid[name];
-
-    // If not found in mappings, dynamically find the server and route the call
-    if (!clientForTool || !serverUuid) {
-      try {
-        // Get all MCP servers for this namespace
-        const serverParams = await getMcpServers(
-          namespaceUuid,
-          includeInactiveServers,
-        );
-
-        // Extract forwarded headers for dynamic tool routing
-        const forwardedHeadersByServer = context.clientRequestHeaders
-          ? extractForwardedHeaders(context.clientRequestHeaders, serverParams)
-          : {};
-
-        // Find the server with the matching name prefix
-        for (const [mcpServerUuid, params] of Object.entries(serverParams)) {
-          // Merge forwarded headers for this server
-          const effectiveParams = forwardedHeadersByServer[mcpServerUuid]
-            ? {
-                ...params,
-                headers: mergeHeaders(
-                  params.headers,
-                  forwardedHeadersByServer[mcpServerUuid],
-                ),
-              }
-            : params;
-
-          const session = await mcpServerPool.getSession(
-            sessionId,
-            mcpServerUuid,
-            effectiveParams,
-            namespaceUuid,
-          );
-
-          if (session) {
-            const capabilities = session.client.getServerCapabilities();
-            if (!capabilities?.tools) continue;
-
-            // Use name assigned by user, fallback to name from server
-            const serverName =
-              params.name || session.client.getServerVersion()?.name || "";
-
-            if (sanitizeName(serverName) === serverPrefix) {
-              // Found the server, now check if it has this tool with pagination
-              try {
-                let foundTool = false;
-                let cursor: string | undefined = undefined;
-                let hasMore = true;
-
-                while (hasMore && !foundTool) {
-                  const result: ListToolsResult = await session.client.request(
-                    {
-                      method: "tools/list",
-                      params: { cursor: cursor },
-                    },
-                    ListToolsResultSchema,
-                  );
-
-                  if (
-                    result.tools?.some(
-                      (tool: Tool) => tool.name === originalToolName,
-                    )
-                  ) {
-                    foundTool = true;
-                    // Tool exists, populate mappings for future use and use it
-                    clientForTool = session;
-                    serverUuid = mcpServerUuid;
-                    toolToClient[name] = session;
-                    toolToServerUuid[name] = mcpServerUuid;
-                    break;
-                  }
-
-                  cursor = result.nextCursor;
-                  hasMore = !!result.nextCursor;
-                }
-
-                if (foundTool) {
-                  break;
-                }
-              } catch (error) {
-                logger.error(
-                  `Error checking tools for server ${serverName}:`,
-                  error,
-                );
-                continue;
-              }
-            }
-          }
-        }
-      } catch (error) {
-        logger.error(`Error dynamically finding tool ${name}:`, error);
-      }
-    }
-
-    if (!clientForTool) {
-      throw new Error(`Unknown tool: ${name}`);
-    }
-
-    if (!serverUuid) {
-      throw new Error(`Server UUID not found for tool: ${name}`);
-    }
-
-    const abortController = new AbortController();
-
-    // Get configurable timeout values
-    const resetTimeoutOnProgress =
-      await configService.getMcpResetTimeoutOnProgress();
-    const timeout = await configService.getMcpTimeout();
-    const maxTotalTimeout = await configService.getMcpMaxTotalTimeout();
-
-    const mcpRequestOptions: RequestOptions = {
-      signal: abortController.signal,
-      resetTimeoutOnProgress,
-      timeout,
-      maxTotalTimeout,
-    };
-
-    const callOnce = (session: ConnectedClient) =>
-      session.client.request(
-        {
-          method: "tools/call",
-          params: {
-            name: originalToolName,
-            arguments: args || {},
-            _meta: request.params._meta,
-          },
-        },
-        CompatibilityCallToolResultSchema,
-        mcpRequestOptions,
-      );
-
-    try {
-      return (await callOnce(clientForTool)) as CallToolResult;
-    } catch (error) {
-      if (!isBackendSessionLostError(error)) {
-        logger.error(
-          `Error calling tool "${name}" through ${
-            clientForTool.client.getServerVersion()?.name || "unknown"
-          }:`,
-          error,
-        );
-        throw error;
-      }
-
-      logger.warn(
-        `Backend reported session lost for server ${serverUuid} on tool "${name}"; invalidating pool and retrying once.`,
-      );
-
-      await mcpServerPool.invalidateServerConnection(sessionId, serverUuid);
-      delete toolToClient[name];
-
-      const serverParamsMap = await getMcpServers(
+    let route = toolRoutes[name];
+    if (!route) {
+      const serverParams = await getMcpServers(
         namespaceUuid,
         includeInactiveServers,
       );
-      const params = serverParamsMap[serverUuid];
-      if (!params) {
-        throw new Error(
-          `Cannot re-initialize session: server ${serverUuid} no longer present in namespace ${namespaceUuid}`,
-        );
-      }
+      const forwardedHeadersByServer = context.clientRequestHeaders
+        ? extractForwardedHeaders(context.clientRequestHeaders, serverParams)
+        : {};
 
-      const freshSession = await mcpServerPool.getSession(
-        sessionId,
-        serverUuid,
-        params,
+      for (const [serverUuid, params] of Object.entries(serverParams)) {
+        if (params.name && sanitizeName(params.name) !== serverPrefix) continue;
+        const effectiveParams = forwardedHeadersByServer[serverUuid]
+          ? {
+              ...params,
+              headers: mergeHeaders(
+                params.headers,
+                forwardedHeadersByServer[serverUuid],
+              ),
+            }
+          : params;
+        try {
+          const { requestOptions, deadlineAt } = await operationOptions();
+          const foundTool = await executeMcpOperation({
+            operation: "tools/list",
+            sessionId: context.sessionId,
+            namespaceUuid,
+            serverUuid,
+            params: effectiveParams,
+            retryOnTransportLoss: true,
+            deadlineAt,
+            attempt: async ({ client }) => {
+              const actualServerName =
+                client.getServerVersion()?.name || params.name || "";
+              const serverName = params.name || actualServerName;
+              if (
+                !client.getServerCapabilities()?.tools ||
+                sanitizeName(serverName) !== serverPrefix ||
+                actualServerName === `metamcp-unified-${namespaceUuid}` ||
+                isSameServerInstance(params, serverUuid)
+              )
+                return false;
+              let cursor: string | undefined;
+              do {
+                const result: ListToolsResult = await client.request(
+                  { method: "tools/list", params: { cursor } },
+                  ListToolsResultSchema,
+                  requestOptions,
+                );
+                if (result.tools.some((tool) => tool.name === originalToolName))
+                  return true;
+                cursor = result.nextCursor;
+              } while (cursor);
+              return false;
+            },
+          });
+          if (foundTool) {
+            route = { serverUuid, params: effectiveParams };
+            toolRoutes[name] = route;
+            break;
+          }
+        } catch (error) {
+          logger.error(
+            `Error checking tools for server ${params.name || serverUuid}:`,
+            error,
+          );
+        }
+      }
+    }
+
+    if (!route) throw new Error(`Unknown tool: ${name}`);
+    const { requestOptions, deadlineAt } = await operationOptions();
+    try {
+      return (await executeMcpOperation({
+        ...route,
+        operation: "tools/call",
+        sessionId: context.sessionId,
         namespaceUuid,
+        deadlineAt,
+        // A network loss does not prove whether a side effect was applied.
+        retryOnTransportLoss: false,
+        attempt: ({ client }) =>
+          client.request(
+            {
+              method: "tools/call",
+              params: {
+                name: originalToolName,
+                arguments: args || {},
+                _meta: request.params._meta,
+              },
+            },
+            CompatibilityCallToolResultSchema,
+            requestOptions,
+          ),
+      })) as CallToolResult;
+    } catch (error) {
+      logger.error(
+        `Error calling tool "${name}" through ${route.params.name || route.serverUuid}:`,
+        error,
       );
-      if (!freshSession) {
-        throw new Error(
-          `Failed to re-initialize session for server ${serverUuid} after backend session loss`,
-        );
-      }
-
-      toolToClient[name] = freshSession;
-
-      try {
-        return (await callOnce(freshSession)) as CallToolResult;
-      } catch (retryError) {
-        logger.error(
-          `Error calling tool "${name}" through ${
-            freshSession.client.getServerVersion()?.name || "unknown"
-          } after session re-initialize:`,
-          retryError,
-        );
-        throw retryError;
-      }
+      throw error;
     }
   };
 
@@ -698,9 +573,9 @@ export const createServer = async (
   // Get Prompt Handler
   server.setRequestHandler(GetPromptRequestSchema, async (request) => {
     const { name } = request.params;
-    const clientForPrompt = promptToClient[name];
+    const route = promptRoutes[name];
 
-    if (!clientForPrompt) {
+    if (!route) {
       throw new Error(`Unknown prompt: ${name}`);
     }
 
@@ -712,23 +587,34 @@ export const createServer = async (
       }
 
       const promptName = parsed.originalToolName;
-      const response = await clientForPrompt.client.request(
-        {
-          method: "prompts/get",
-          params: {
-            name: promptName,
-            arguments: request.params.arguments || {},
-            _meta: request.params._meta,
-          },
-        },
-        GetPromptResultSchema,
-      );
+      const { requestOptions, deadlineAt } = await operationOptions();
+      const response = await executeMcpOperation({
+        ...route,
+        operation: "prompts/get",
+        sessionId,
+        namespaceUuid,
+        deadlineAt,
+        retryOnTransportLoss: true,
+        attempt: ({ client }) =>
+          client.request(
+            {
+              method: "prompts/get",
+              params: {
+                name: promptName,
+                arguments: request.params.arguments || {},
+                _meta: request.params._meta,
+              },
+            },
+            GetPromptResultSchema,
+            requestOptions,
+          ),
+      });
 
       return response;
     } catch (error) {
       logger.error(
         `Error getting prompt through ${
-          clientForPrompt.client.getServerVersion()?.name
+          route.params.name || route.serverUuid
         }:`,
         error,
       );
@@ -794,51 +680,27 @@ export const createServer = async (
             }
           : params;
 
-        const session = await mcpServerPool.getSession(
-          sessionId,
-          uuid,
-          effectiveParams,
-          namespaceUuid,
-        );
-        if (!session) {
-          logger.error(
-            `prompts/list: no session available for server ${params.name || uuid} — excluded from namespace response (error state, connection cap, or backend unreachable)`,
-          );
-          failedServers.push(params.name || uuid);
-          return;
-        }
-
-        // Now check for self-referencing using the actual MCP server name
-        const serverVersion = session.client.getServerVersion();
-        const actualServerName = serverVersion?.name || params.name || "";
-        const ourServerName = `metamcp-unified-${namespaceUuid}`;
-
-        if (actualServerName === ourServerName) {
-          logger.info(
-            `Skipping self-referencing MetaMCP server in prompts: "${actualServerName}"`,
-          );
-          return;
-        }
-
-        const capabilities = session.client.getServerCapabilities();
-        if (!capabilities?.prompts) return;
-
-        // Use name assigned by user, fallback to name from server
-        const serverName =
-          params.name || session.client.getServerVersion()?.name || "";
+        let serverName = params.name || "";
         try {
-          let activeSession = session;
-          const result = await requestWithSessionRecovery({
-            pool: mcpServerPool,
+          const { requestOptions, deadlineAt } = await operationOptions();
+          const result = await executeMcpOperation<ListPromptsResult>({
             sessionId,
             serverUuid: uuid,
-            params,
+            params: effectiveParams,
             namespaceUuid,
             operation: "prompts/list",
-            serverName,
-            session,
-            attempt: (active) =>
-              active.client.request(
+            retryOnTransportLoss: true,
+            deadlineAt,
+            attempt: ({ client }) => {
+              const actualServerName =
+                client.getServerVersion()?.name || params.name || "";
+              if (
+                actualServerName === `metamcp-unified-${namespaceUuid}` ||
+                !client.getServerCapabilities()?.prompts
+              )
+                return Promise.resolve({ prompts: [] });
+              serverName = params.name || actualServerName;
+              return client.request(
                 {
                   method: "prompts/list",
                   params: {
@@ -847,16 +709,18 @@ export const createServer = async (
                   },
                 },
                 ListPromptsResultSchema,
-              ),
-            onFreshSession: (fresh) => {
-              activeSession = fresh;
+                requestOptions,
+              );
             },
           });
 
           if (result.prompts) {
             const promptsWithSource = result.prompts.map((prompt) => {
               const promptName = `${sanitizeName(serverName)}__${prompt.name}`;
-              promptToClient[promptName] = activeSession;
+              promptRoutes[promptName] = {
+                serverUuid: uuid,
+                params: effectiveParams,
+              };
               return {
                 ...prompt,
                 name: promptName,
@@ -942,51 +806,27 @@ export const createServer = async (
             }
           : params;
 
-        const session = await mcpServerPool.getSession(
-          sessionId,
-          uuid,
-          effectiveParams,
-          namespaceUuid,
-        );
-        if (!session) {
-          logger.error(
-            `resources/list: no session available for server ${params.name || uuid} — excluded from namespace response (error state, connection cap, or backend unreachable)`,
-          );
-          failedServers.push(params.name || uuid);
-          return;
-        }
-
-        // Now check for self-referencing using the actual MCP server name
-        const serverVersion = session.client.getServerVersion();
-        const actualServerName = serverVersion?.name || params.name || "";
-        const ourServerName = `metamcp-unified-${namespaceUuid}`;
-
-        if (actualServerName === ourServerName) {
-          logger.info(
-            `Skipping self-referencing MetaMCP server in resources: "${actualServerName}"`,
-          );
-          return;
-        }
-
-        const capabilities = session.client.getServerCapabilities();
-        if (!capabilities?.resources) return;
-
-        // Use name assigned by user, fallback to name from server
-        const serverName =
-          params.name || session.client.getServerVersion()?.name || "";
+        let serverName = params.name || "";
         try {
-          let activeSession = session;
-          const result = await requestWithSessionRecovery({
-            pool: mcpServerPool,
+          const { requestOptions, deadlineAt } = await operationOptions();
+          const result = await executeMcpOperation<ListResourcesResult>({
             sessionId,
             serverUuid: uuid,
-            params,
+            params: effectiveParams,
             namespaceUuid,
             operation: "resources/list",
-            serverName,
-            session,
-            attempt: (active) =>
-              active.client.request(
+            retryOnTransportLoss: true,
+            deadlineAt,
+            attempt: ({ client }) => {
+              const actualServerName =
+                client.getServerVersion()?.name || params.name || "";
+              if (
+                actualServerName === `metamcp-unified-${namespaceUuid}` ||
+                !client.getServerCapabilities()?.resources
+              )
+                return Promise.resolve({ resources: [] });
+              serverName = params.name || actualServerName;
+              return client.request(
                 {
                   method: "resources/list",
                   params: {
@@ -995,15 +835,17 @@ export const createServer = async (
                   },
                 },
                 ListResourcesResultSchema,
-              ),
-            onFreshSession: (fresh) => {
-              activeSession = fresh;
+                requestOptions,
+              );
             },
           });
 
           if (result.resources) {
             const resourcesWithSource = result.resources.map((resource) => {
-              resourceToClient[resource.uri] = activeSession;
+              resourceRoutes[resource.uri] = {
+                serverUuid: uuid,
+                params: effectiveParams,
+              };
               return {
                 ...resource,
                 name: resource.name || "",
@@ -1033,27 +875,38 @@ export const createServer = async (
   // Read Resource Handler
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     const { uri } = request.params;
-    const clientForResource = resourceToClient[uri];
+    const route = resourceRoutes[uri];
 
-    if (!clientForResource) {
+    if (!route) {
       throw new Error(`Unknown resource: ${uri}`);
     }
 
     try {
-      return await clientForResource.client.request(
-        {
-          method: "resources/read",
-          params: {
-            uri,
-            _meta: request.params._meta,
-          },
-        },
-        ReadResourceResultSchema,
-      );
+      const { requestOptions, deadlineAt } = await operationOptions();
+      return await executeMcpOperation({
+        ...route,
+        operation: "resources/read",
+        sessionId,
+        namespaceUuid,
+        deadlineAt,
+        retryOnTransportLoss: true,
+        attempt: ({ client }) =>
+          client.request(
+            {
+              method: "resources/read",
+              params: {
+                uri,
+                _meta: request.params._meta,
+              },
+            },
+            ReadResourceResultSchema,
+            requestOptions,
+          ),
+      });
     } catch (error) {
       logger.error(
         `Error reading resource through ${
-          clientForResource.client.getServerVersion()?.name
+          route.params.name || route.serverUuid
         }:`,
         error,
       );
@@ -1121,63 +974,40 @@ export const createServer = async (
               }
             : params;
 
-          const session = await mcpServerPool.getSession(
-            sessionId,
-            uuid,
-            effectiveParams,
-            namespaceUuid,
-          );
-          if (!session) {
-            logger.error(
-              `resources/templates/list: no session available for server ${params.name || uuid} — excluded from namespace response (error state, connection cap, or backend unreachable)`,
-            );
-            failedServers.push(params.name || uuid);
-            return;
-          }
-
-          // Now check for self-referencing using the actual MCP server name
-          const serverVersion = session.client.getServerVersion();
-          const actualServerName = serverVersion?.name || params.name || "";
-          const ourServerName = `metamcp-unified-${namespaceUuid}`;
-
-          if (actualServerName === ourServerName) {
-            logger.info(
-              `Skipping self-referencing MetaMCP server in resource templates: "${actualServerName}"`,
-            );
-            return;
-          }
-
-          const capabilities = session.client.getServerCapabilities();
-          if (!capabilities?.resources) return;
-
-          const serverName =
-            params.name || session.client.getServerVersion()?.name || "";
-
+          let serverName = params.name || "";
           try {
-            // No per-client map to repoint here (templates aren't keyed to a
-            // client), so onFreshSession is omitted — the recovery still
-            // invalidates + retries on the fresh session.
-            const result = await requestWithSessionRecovery({
-              pool: mcpServerPool,
-              sessionId,
-              serverUuid: uuid,
-              params,
-              namespaceUuid,
-              operation: "resources/templates/list",
-              serverName,
-              session,
-              attempt: (active) =>
-                active.client.request(
-                  {
-                    method: "resources/templates/list",
-                    params: {
-                      cursor: request.params?.cursor,
-                      _meta: request.params?._meta,
+            const { requestOptions, deadlineAt } = await operationOptions();
+            const result =
+              await executeMcpOperation<ListResourceTemplatesResult>({
+                sessionId,
+                serverUuid: uuid,
+                params: effectiveParams,
+                namespaceUuid,
+                operation: "resources/templates/list",
+                retryOnTransportLoss: true,
+                deadlineAt,
+                attempt: ({ client }) => {
+                  const actualServerName =
+                    client.getServerVersion()?.name || params.name || "";
+                  if (
+                    actualServerName === `metamcp-unified-${namespaceUuid}` ||
+                    !client.getServerCapabilities()?.resources
+                  )
+                    return Promise.resolve({ resourceTemplates: [] });
+                  serverName = params.name || actualServerName;
+                  return client.request(
+                    {
+                      method: "resources/templates/list",
+                      params: {
+                        cursor: request.params?.cursor,
+                        _meta: request.params?._meta,
+                      },
                     },
-                  },
-                  ListResourceTemplatesResultSchema,
-                ),
-            });
+                    ListResourceTemplatesResultSchema,
+                    requestOptions,
+                  );
+                },
+              });
 
             if (result.resourceTemplates) {
               const templatesWithSource = result.resourceTemplates.map(

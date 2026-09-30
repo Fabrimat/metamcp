@@ -1,0 +1,177 @@
+import type { ServerParameters } from "@repo/zod-types";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { executeMcpOperation } from "../../../lib/metamcp/operation-executor";
+import {
+  createOriginalCallToolHandler,
+  createOriginalListToolsHandler,
+} from "./handlers";
+
+const h = vi.hoisted(() => ({
+  acquire: vi.fn(),
+  legacy: vi.fn(),
+  stale: vi.fn(),
+  replacement: vi.fn(),
+  discard: vi.fn(),
+}));
+vi.mock("../../../db/index", () => ({ db: {}, pool: {} }));
+vi.mock("../../../lib/metamcp/operation-executor", async (original) => {
+  const actual =
+    await original<typeof import("../../../lib/metamcp/operation-executor")>();
+  return { ...actual, executeMcpOperation: vi.fn(actual.executeMcpOperation) };
+});
+vi.mock("../../../lib/metamcp/mcp-server-pool", () => ({
+  mcpServerPool: {
+    getSession: h.legacy,
+    getCredentialAwareSession: h.acquire,
+    discardConnection: h.discard,
+  },
+}));
+vi.mock("../../../lib/metamcp/fetch-metamcp", () => ({
+  getMcpServers: async () => ({
+    server: {
+      uuid: "server",
+      name: "railway",
+      type: "STDIO",
+    } as ServerParameters,
+  }),
+}));
+vi.mock("../../../lib/config.service", () => ({
+  configService: {
+    getMcpTimeout: async () => 1000,
+    getMcpMaxTotalTimeout: async () => 5000,
+    getMcpResetTimeoutOnProgress: async () => true,
+  },
+}));
+vi.mock(
+  "../../../lib/metamcp/metamcp-middleware/audit-requests.functional",
+  () => ({ createAuditCallToolMiddleware: vi.fn() }),
+);
+vi.mock(
+  "../../../lib/metamcp/metamcp-middleware/filter-tools.functional",
+  () => ({
+    createFilterCallToolMiddleware: vi.fn(),
+    createFilterListToolsMiddleware: vi.fn(),
+  }),
+);
+vi.mock(
+  "../../../lib/metamcp/metamcp-middleware/tool-overrides.functional",
+  () => ({
+    createToolOverridesCallToolMiddleware: vi.fn(),
+    createToolOverridesListToolsMiddleware: vi.fn(),
+  }),
+);
+vi.mock("../../../lib/metamcp/metamcp-middleware/tool-identity", () => ({
+  resolveToolIdentity: vi.fn(),
+}));
+
+const context = {
+  namespaceUuid: "namespace",
+  sessionId: "session",
+  endpointName: "test",
+};
+const client = (request: typeof h.stale) => ({
+  client: {
+    request,
+    getServerCapabilities: () => ({ tools: {} }),
+    getServerVersion: () => ({ name: "railway" }),
+  },
+});
+const response = {
+  tools: [{ name: "deploy", inputSchema: { type: "object" } }],
+  content: [{ type: "text", text: "deployed" }],
+};
+const invoke = (operation: string) =>
+  operation === "tools/list"
+    ? createOriginalListToolsHandler()(
+        {
+          method: "tools/list",
+          params: { _meta: { progressToken: "progress" } },
+        },
+        context,
+      )
+    : createOriginalCallToolHandler()(
+        {
+          method: "tools/call",
+          params: {
+            name: "railway__deploy",
+            arguments: { project: "app" },
+            _meta: { progressToken: "progress" },
+          },
+        },
+        context,
+      );
+
+describe("OpenAPI executor routing", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    h.stale.mockReset().mockResolvedValue(response);
+    h.replacement.mockReset().mockResolvedValue(response);
+    h.legacy.mockResolvedValue(client(h.stale));
+    h.acquire.mockReset().mockResolvedValue(client(h.replacement));
+  });
+  it.each([
+    ["tools/list", true],
+    ["tools/call", false],
+  ] as const)(
+    "routes %s through the executor",
+    async (operation, retryOnTransportLoss) => {
+      const result = await invoke(operation);
+      expect(result).toBeDefined();
+      expect(executeMcpOperation).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          operation,
+          retryOnTransportLoss,
+          sessionId: "session",
+          namespaceUuid: "namespace",
+          serverUuid: "server",
+          deadlineAt: expect.any(Number),
+        }),
+      );
+      expect(h.stale).not.toHaveBeenCalled();
+      expect(h.replacement).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: operation,
+          params: expect.objectContaining({
+            _meta: { progressToken: "progress" },
+          }),
+        }),
+        expect.anything(),
+        expect.objectContaining({
+          timeout: 1000,
+          maxTotalTimeout: 5000,
+          resetTimeoutOnProgress: true,
+        }),
+      );
+      if (operation === "tools/list")
+        expect(result).toMatchObject({ tools: [{ name: "railway__deploy" }] });
+      else expect(result).toMatchObject({ content: response.content });
+    },
+  );
+  it("restarts paginated list discovery on a replacement transport", async () => {
+    h.acquire.mockResolvedValueOnce(client(h.stale));
+    h.stale
+      .mockResolvedValueOnce({ tools: [{ name: "discard" }], nextCursor: "p2" })
+      .mockRejectedValueOnce(new Error("connection reset"));
+    await expect(invoke("tools/list")).resolves.toMatchObject({
+      tools: [{ name: "railway__deploy" }],
+    });
+    expect(
+      h.stale.mock.calls.map(([request]) => request.params.cursor),
+    ).toEqual([undefined, "p2"]);
+    expect(h.replacement.mock.calls[0]?.[0]).toMatchObject({
+      params: { cursor: undefined },
+    });
+    expect(h.discard).toHaveBeenCalledOnce();
+  });
+  it("does not retry an ambiguous tools/call network loss", async () => {
+    h.acquire.mockResolvedValueOnce(client(h.stale));
+    h.stale.mockRejectedValueOnce(new Error("connection reset"));
+    await expect(invoke("tools/call")).rejects.toMatchObject({
+      failureCode: "temporary_upstream_failure",
+    });
+    expect(h.stale).toHaveBeenCalledOnce();
+    expect(h.replacement).not.toHaveBeenCalled();
+    expect(h.discard).not.toHaveBeenCalled();
+  });
+});

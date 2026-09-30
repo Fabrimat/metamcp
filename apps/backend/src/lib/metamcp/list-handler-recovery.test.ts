@@ -1,337 +1,362 @@
-import { DatabaseOAuthSession, ServerParameters } from "@repo/zod-types";
+import { readFile } from "node:fs/promises";
+
+import type { ServerParameters } from "@repo/zod-types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { oauthSessionsRepository } from "../../db/repositories";
-import { tryRefreshUpstreamTokens } from "../oauth-upstream/refresh-on-401";
-import { ConnectedClient } from "./client";
-import {
-  RecoverySessionPool,
-  requestWithSessionRecovery,
-} from "./list-handler-recovery";
+import { createServer } from "./metamcp-proxy";
+import { executeMcpOperation } from "./operation-executor";
 
+const h = vi.hoisted(() => ({
+  handlers: new Map<string, (request: unknown) => Promise<unknown>>(),
+  acquire: vi.fn(),
+  legacyAcquire: vi.fn(),
+  staleRequest: vi.fn(),
+  replacementRequest: vi.fn(),
+  discard: vi.fn(),
+  refresh: vi.fn(),
+  getServers: vi.fn(),
+}));
+vi.mock("@modelcontextprotocol/sdk/server/index.js", () => ({
+  Server: class {
+    setRequestHandler(
+      schema: { shape: { method: { value: string } } },
+      handler: (request: unknown) => Promise<unknown>,
+    ) {
+      h.handlers.set(schema.shape.method.value, handler);
+    }
+  },
+}));
+vi.mock("./operation-executor", async (original) => {
+  const actual = await original<typeof import("./operation-executor")>();
+  return { ...actual, executeMcpOperation: vi.fn(actual.executeMcpOperation) };
+});
+vi.mock("./mcp-server-pool", () => ({
+  mcpServerPool: {
+    getSession: h.legacyAcquire,
+    getCredentialAwareSession: h.acquire,
+    discardConnection: h.discard,
+    invalidateCredentialConnections: vi.fn(),
+    getPoolStatus: () => ({ idle: 1, active: 1 }),
+  },
+}));
+vi.mock("./fetch-metamcp", () => ({ getMcpServers: h.getServers }));
+vi.mock("../../db/index", () => ({ db: {}, pool: {} }));
+vi.mock("../../db/repositories", () => ({ oauthSessionsRepository: {} }));
 vi.mock("../oauth-upstream/refresh-on-401", () => ({
   tryRefreshUpstreamTokens: vi.fn(),
 }));
-vi.mock("../../db/repositories", () => ({
-  oauthSessionsRepository: {
-    findByMcpServerAndUser: vi.fn(),
+vi.mock("../oauth-upstream/refresh-coordinator", () => ({
+  OAuthRefreshCoordinator: class {
+    refresh = h.refresh;
   },
 }));
-
-// The exact envelope shape the backend produces when its session died
-// (matches session-error.test.ts fixtures). isRecoverableBackendError
-// must classify it as recoverable.
-const sessionLostError = () =>
-  new Error(
-    'Error POSTing to endpoint (HTTP 404): {"jsonrpc":"2.0","id":"server-error","error":{"code":-32600,"message":"Session not found"}}',
-  );
-
-const transportLostError = () => new Error("Not connected");
-
-const makeSession = (label: string): ConnectedClient =>
-  ({ label }) as unknown as ConnectedClient;
-
-const params = { uuid: "server-1", name: "test-server" } as ServerParameters;
-
-const oauthSessionWithTokens = (
-  accessToken: string,
-  refreshToken: string,
-): DatabaseOAuthSession => ({
-  uuid: "oauth-session-1",
-  mcp_server_uuid: "server-1",
-  user_id: "user-1",
-  client_information: null,
-  tokens: {
-    access_token: accessToken,
-    refresh_token: refreshToken,
-    token_type: "Bearer",
+vi.mock("../oauth-upstream/provider", () => ({
+  OAuthUpstreamClientProvider: class {},
+}));
+vi.mock("../oauth-upstream/token-exchange", () => ({
+  resolveOAuthTokenContext: vi.fn(),
+}));
+vi.mock("../../db/repositories/namespaces.repo", () => ({
+  namespacesRepository: { findByUuid: vi.fn().mockResolvedValue({}) },
+}));
+vi.mock("../../trpc/tools.impl", () => ({
+  toolsImplementations: { sync: vi.fn() },
+}));
+vi.mock("../admin-mcp/admin-session-context", () => ({
+  getAdminToolsContext: vi.fn(),
+}));
+vi.mock("../admin-mcp/tools-registry", () => ({
+  executeAdminTool: vi.fn(),
+  getAdminToolsForMcp: vi.fn(),
+  isExposedAdminToolName: () => false,
+}));
+vi.mock("../config.service", () => ({
+  configService: {
+    getMcpTimeout: async () => 1000,
+    getMcpMaxTotalTimeout: async () => 5000,
+    getMcpResetTimeoutOnProgress: async () => true,
   },
-  code_verifier: null,
-  expected_state: null,
-  discovery_state: null,
-  authorization_state: "AUTHORIZED",
-  token_generation: 1,
-  auth_surface_revision: 1,
-  authorization_epoch: "00000000-0000-0000-0000-000000000001",
-  provider_subject: null,
-  tokens_issued_at: new Date("2026-09-24T12:00:00Z"),
-  created_at: new Date("2026-09-24T12:00:00Z"),
-  updated_at: new Date("2026-09-24T12:00:00Z"),
-});
+}));
+vi.mock("./tools-sync-cache", () => ({
+  toolsSyncCache: { hasChanged: () => false },
+}));
+vi.mock("./metamcp-middleware/audit-requests.functional", () => ({
+  createAuditCallToolMiddleware: () => (handler: unknown) => handler,
+}));
+vi.mock("./metamcp-middleware/filter-tools.functional", () => ({
+  createFilterCallToolMiddleware: () => (handler: unknown) => handler,
+  createFilterListToolsMiddleware: () => (handler: unknown) => handler,
+}));
+vi.mock("./metamcp-middleware/tool-overrides.functional", () => ({
+  createToolOverridesCallToolMiddleware: () => (handler: unknown) => handler,
+  createToolOverridesListToolsMiddleware: () => (handler: unknown) => handler,
+  mapOverrideNameToOriginal: async (name: string) => name,
+}));
+vi.mock("./metamcp-middleware/tool-identity", () => ({
+  resolveToolIdentity: vi.fn(),
+}));
 
-const makePool = (freshSession: ConnectedClient | undefined) => {
-  const pool: RecoverySessionPool = {
-    invalidateServerConnection: vi.fn().mockResolvedValue(undefined),
-    getSession: vi.fn().mockResolvedValue(freshSession),
-  };
-  return pool;
+const params: ServerParameters = {
+  uuid: "server",
+  name: "railway",
+  type: "STREAMABLE_HTTP",
+  url: "https://provider.test/mcp",
+  oauth_user_id: "user",
+  description: "",
+  stderr: "inherit",
+  created_at: "2026-09-30",
+  status: "active",
+  headers: { "x-static": "static" },
+  forward_headers: { "x-project": "x-project" },
+};
+const responseFor = (method: string) => {
+  switch (method) {
+    case "tools/list":
+      return { tools: [{ name: "deploy", inputSchema: { type: "object" } }] };
+    case "tools/call":
+      return { content: [{ type: "text", text: "deployed" }] };
+    case "prompts/list":
+      return { prompts: [{ name: "review" }] };
+    case "prompts/get":
+      return { messages: [] };
+    case "resources/list":
+      return { resources: [{ uri: "file:///report", name: "report" }] };
+    case "resources/templates/list":
+      return {
+        resourceTemplates: [{ name: "reports", uriTemplate: "file:///{id}" }],
+      };
+    case "resources/read":
+      return { contents: [{ uri: "file:///report", text: "report" }] };
+    default:
+      throw new Error(`Unexpected method ${method}`);
+  }
+};
+const client = (request: typeof h.staleRequest, generation: number) => ({
+  client: {
+    request,
+    getServerCapabilities: () => ({ tools: {}, prompts: {}, resources: {} }),
+    getServerVersion: () => ({ name: "railway" }),
+  },
+  tokenGeneration: generation,
+  credentialUuid: "credential",
+  cleanup: vi.fn(),
+});
+const invoke = (method: string, extra: Record<string, unknown> = {}) => {
+  const handler = h.handlers.get(method);
+  if (!handler) throw new Error(`Missing handler: ${method}`);
+  return handler({
+    method,
+    params: {
+      ...(method === "tools/call"
+        ? { name: "railway__deploy", arguments: { project: "app" } }
+        : {}),
+      ...(method === "prompts/get"
+        ? { name: "railway__review", arguments: { topic: "test" } }
+        : {}),
+      ...(method === "resources/read" ? { uri: "file:///report" } : {}),
+      _meta: { progressToken: "progress", trace: "trace" },
+      ...extra,
+    },
+  });
 };
 
-const baseOpts = (pool: RecoverySessionPool, session: ConnectedClient) => ({
-  pool,
-  sessionId: "session-abc",
-  serverUuid: "server-1",
-  params,
-  namespaceUuid: "ns-1",
-  operation: "tools/list",
-  serverName: "test-server",
-  session,
-});
-
-describe("requestWithSessionRecovery", () => {
-  beforeEach(() => {
-    vi.mocked(oauthSessionsRepository.findByMcpServerAndUser).mockReset();
-    vi.mocked(tryRefreshUpstreamTokens).mockReset();
-  });
-
-  it("returns the first attempt's result without touching the pool", async () => {
-    const session = makeSession("stale");
-    const pool = makePool(undefined);
-    const attempt = vi.fn().mockResolvedValue(["tool-a"]);
-
-    const result = await requestWithSessionRecovery({
-      ...baseOpts(pool, session),
-      attempt,
+describe("aggregate operations through the OAuth executor", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    h.handlers.clear();
+    h.getServers.mockResolvedValue({ server: params });
+    h.staleRequest
+      .mockReset()
+      .mockImplementation(async ({ method }) => responseFor(method));
+    h.replacementRequest
+      .mockReset()
+      .mockImplementation(async ({ method }) => responseFor(method));
+    h.legacyAcquire.mockResolvedValue(client(h.staleRequest, 1));
+    h.acquire.mockReset().mockResolvedValue(client(h.replacementRequest, 2));
+    h.refresh.mockResolvedValue({
+      kind: "refreshed",
+      credential: { token_generation: 2 },
     });
-
-    expect(result).toEqual(["tool-a"]);
-    expect(attempt).toHaveBeenCalledTimes(1);
-    expect(attempt).toHaveBeenCalledWith(session);
-    expect(pool.invalidateServerConnection).not.toHaveBeenCalled();
-    expect(pool.getSession).not.toHaveBeenCalled();
-  });
-
-  it("invalidates, re-acquires, and retries once on a session-lost envelope", async () => {
-    const stale = makeSession("stale");
-    const fresh = makeSession("fresh");
-    const pool = makePool(fresh);
-    const attempt = vi
-      .fn()
-      .mockRejectedValueOnce(sessionLostError())
-      .mockResolvedValueOnce(["tool-b"]);
-    const onFreshSession = vi.fn();
-
-    const result = await requestWithSessionRecovery({
-      ...baseOpts(pool, stale),
-      attempt,
-      onFreshSession,
+    await createServer("namespace", "session", false, {
+      "x-project": "forwarded",
     });
-
-    expect(result).toEqual(["tool-b"]);
-    expect(pool.invalidateServerConnection).toHaveBeenCalledWith(
-      "session-abc",
-      "server-1",
-    );
-    expect(pool.getSession).toHaveBeenCalledWith(
-      "session-abc",
-      "server-1",
-      params,
-      "ns-1",
-    );
-    expect(onFreshSession).toHaveBeenCalledWith(fresh);
-    expect(attempt).toHaveBeenNthCalledWith(1, stale);
-    expect(attempt).toHaveBeenNthCalledWith(2, fresh);
   });
-
-  it("recovers from the SDK transport-lost envelope too", async () => {
-    const stale = makeSession("stale");
-    const fresh = makeSession("fresh");
-    const pool = makePool(fresh);
-    const attempt = vi
-      .fn()
-      .mockRejectedValueOnce(transportLostError())
-      .mockResolvedValueOnce("ok");
-
-    await expect(
-      requestWithSessionRecovery({ ...baseOpts(pool, stale), attempt }),
-    ).resolves.toBe("ok");
-    expect(pool.invalidateServerConnection).toHaveBeenCalledTimes(1);
-  });
-
-  it("refreshes an upstream rejected OAuth token before reconnecting tools/list", async () => {
-    const stale = makeSession("stale");
-    const fresh = makeSession("fresh");
-    const pool = makePool(fresh);
-    const oauthParams = {
-      ...params,
-      type: "STREAMABLE_HTTP",
-      url: "https://api.example.test/mcp",
-      oauth_user_id: "user-1",
-      oauth_tokens: { access_token: "old", refresh_token: "refresh-1" },
-    } as ServerParameters;
-    vi.mocked(tryRefreshUpstreamTokens).mockResolvedValueOnce({
-      status: "refreshed",
-      tokens: {
-        access_token: "new",
-        refresh_token: "refresh-2",
-        token_type: "Bearer",
-        expires_at: Date.now() + 3600_000,
-      },
-    });
-    const attempt = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("Invalid or expired OAuth access token"))
-      .mockResolvedValueOnce(["elevenlabs-tool"]);
-
-    await expect(
-      requestWithSessionRecovery({
-        ...baseOpts(pool, stale),
-        params: oauthParams,
-        attempt,
-      }),
-    ).resolves.toEqual(["elevenlabs-tool"]);
-
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledOnce();
-    expect(pool.getSession).toHaveBeenCalledWith(
-      "session-abc",
-      "server-1",
-      expect.objectContaining({
-        oauth_tokens: expect.objectContaining({
-          access_token: "new",
-          refresh_token: "refresh-2",
+  it.each([
+    "tools/list",
+    "prompts/list",
+    "prompts/get",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+  ])(
+    "routes %s through a newly acquired client with effective params",
+    async (operation) => {
+      if (operation === "prompts/get") await invoke("prompts/list");
+      if (operation === "resources/read") await invoke("resources/list");
+      vi.mocked(executeMcpOperation).mockClear();
+      h.replacementRequest.mockClear();
+      const start = Date.now();
+      await invoke(operation);
+      expect(executeMcpOperation).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          operation,
+          retryOnTransportLoss: true,
+          sessionId: "session",
+          namespaceUuid: "namespace",
+          serverUuid: "server",
+          params: expect.objectContaining({
+            headers: { "x-static": "static", "x-project": "forwarded" },
+          }),
+          deadlineAt: expect.any(Number),
         }),
-      }),
-      "ns-1",
+      );
+      expect(
+        vi.mocked(executeMcpOperation).mock.calls[0]?.[0].deadlineAt,
+      ).toBeGreaterThan(start);
+      expect(h.replacementRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: operation,
+          params: expect.objectContaining({
+            _meta: { progressToken: "progress", trace: "trace" },
+          }),
+        }),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(h.staleRequest).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    "tools/list",
+    "prompts/list",
+    "prompts/get",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+  ])("retries safe %s on a replacement transport", async (operation) => {
+    if (operation === "prompts/get") await invoke("prompts/list");
+    if (operation === "resources/read") await invoke("resources/list");
+    h.staleRequest.mockRejectedValueOnce(new Error("connection reset"));
+    h.acquire.mockResolvedValueOnce(client(h.staleRequest, 1));
+    expect(await invoke(operation)).toBeDefined();
+    expect(h.discard).toHaveBeenCalledOnce();
+    expect(h.replacementRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ method: operation }),
+      expect.anything(),
+      expect.anything(),
     );
-    expect(pool.invalidateServerConnection).toHaveBeenCalledOnce();
-    expect(pool.invalidateServerConnection).toHaveBeenCalledWith(
-      "session-abc",
-      "server-1",
-      "user-1",
-    );
-    expect(attempt).toHaveBeenCalledTimes(2);
   });
-
-  it("does not reconnect when the upstream refuses the OAuth refresh", async () => {
-    const session = makeSession("stale");
-    const pool = makePool(makeSession("fresh"));
-    const rejected = new Error("Invalid or expired OAuth access token");
-    const attempt = vi.fn().mockRejectedValue(rejected);
-    const oauthParams = {
-      ...params,
-      type: "STREAMABLE_HTTP",
-      url: "https://api.example.test/mcp",
-      oauth_user_id: "user-1",
-      oauth_tokens: { access_token: "old", refresh_token: "refresh-1" },
-    } as ServerParameters;
-    vi.mocked(tryRefreshUpstreamTokens).mockResolvedValueOnce({
-      status: "failed",
-      error: "invalid_grant",
+  it.each(["tools/list", "dynamic"])(
+    "restarts paginated %s from cursor undefined after a structured 401",
+    async (route) => {
+      h.acquire.mockResolvedValueOnce(client(h.staleRequest, 1));
+      h.staleRequest
+        .mockResolvedValueOnce({
+          tools: [{ name: "discard-me" }],
+          nextCursor: "p2",
+        })
+        .mockRejectedValueOnce(Object.assign(new Error(""), { status: 401 }));
+      const result = await invoke(
+        route === "dynamic" ? "tools/call" : "tools/list",
+      );
+      expect(h.refresh).toHaveBeenCalledOnce();
+      expect(
+        h.staleRequest.mock.calls.map(([request]) => request.params.cursor),
+      ).toEqual([undefined, "p2"]);
+      expect(h.replacementRequest.mock.calls[0]?.[0]).toMatchObject({
+        method: "tools/list",
+        params: { cursor: undefined },
+      });
+      if (route === "tools/list")
+        expect(result).toEqual({
+          tools: [{ name: "railway__deploy", inputSchema: { type: "object" } }],
+        });
+      else expect(result).toEqual(responseFor("tools/call"));
+    },
+  );
+  it.each([false, true])(
+    "routes tools/call with stable metadata (dynamic=%s)",
+    async (dynamic) => {
+      if (!dynamic) await invoke("tools/list");
+      await expect(invoke("tools/call")).resolves.toEqual(
+        responseFor("tools/call"),
+      );
+      expect(executeMcpOperation).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          operation: "tools/call",
+          retryOnTransportLoss: false,
+          serverUuid: "server",
+        }),
+      );
+      expect(h.staleRequest).not.toHaveBeenCalled();
+      expect(h.replacementRequest).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          method: "tools/call",
+          params: {
+            name: "deploy",
+            arguments: { project: "app" },
+            _meta: { progressToken: "progress", trace: "trace" },
+          },
+        }),
+        expect.anything(),
+        expect.objectContaining({
+          timeout: 1000,
+          maxTotalTimeout: 5000,
+          resetTimeoutOnProgress: true,
+        }),
+      );
+    },
+  );
+  it.each(["tools/call", "prompts/get", "resources/read"])(
+    "does not retain the discovered client for %s",
+    async (operation) => {
+      h.acquire.mockResolvedValueOnce(client(h.staleRequest, 1));
+      await invoke(
+        operation === "tools/call"
+          ? "tools/list"
+          : operation === "prompts/get"
+            ? "prompts/list"
+            : "resources/list",
+      );
+      h.staleRequest.mockClear();
+      await invoke(operation);
+      expect(h.staleRequest).not.toHaveBeenCalled();
+      expect(h.replacementRequest).toHaveBeenCalledOnce();
+    },
+  );
+  it("does not replay an ambiguous tools/call transport loss", async () => {
+    await invoke("tools/list");
+    h.acquire.mockResolvedValueOnce(client(h.staleRequest, 1));
+    h.staleRequest.mockRejectedValueOnce(new Error("connection reset"));
+    h.replacementRequest.mockClear();
+    await expect(invoke("tools/call")).rejects.toMatchObject({
+      failureCode: "temporary_upstream_failure",
     });
-
-    await expect(
-      requestWithSessionRecovery({
-        ...baseOpts(pool, session),
-        params: oauthParams,
-        attempt,
-      }),
-    ).rejects.toBe(rejected);
-
-    expect(pool.invalidateServerConnection).not.toHaveBeenCalled();
-    expect(attempt).toHaveBeenCalledTimes(1);
+    expect(h.staleRequest).toHaveBeenCalledOnce();
+    expect(h.replacementRequest).not.toHaveBeenCalled();
+    expect(h.discard).not.toHaveBeenCalled();
   });
-
-  it("uses a token rotated by an earlier stale request without a second refresh", async () => {
-    const pool = makePool(makeSession("fresh"));
-    const firstParams = {
-      ...params,
-      type: "STREAMABLE_HTTP",
-      url: "https://api.example.test/mcp",
-      oauth_user_id: "user-1",
-      oauth_tokens: { access_token: "old", refresh_token: "refresh-1" },
-    } as ServerParameters;
-    const secondParams = {
-      ...firstParams,
-      oauth_tokens: { access_token: "old", refresh_token: "refresh-1" },
-    } as ServerParameters;
-    vi.mocked(oauthSessionsRepository.findByMcpServerAndUser)
-      .mockResolvedValueOnce(oauthSessionWithTokens("old", "refresh-1"))
-      .mockResolvedValueOnce(oauthSessionWithTokens("new", "refresh-2"));
-    vi.mocked(tryRefreshUpstreamTokens)
-      .mockResolvedValueOnce({
-        status: "refreshed",
-        tokens: {
-          access_token: "new",
-          refresh_token: "refresh-2",
-          token_type: "Bearer",
-        },
-      })
-      .mockResolvedValueOnce({ status: "failed", error: "invalid_grant" });
-    const staleTokenError = new Error("Invalid or expired OAuth access token");
-    const firstAttempt = vi
-      .fn()
-      .mockRejectedValueOnce(staleTokenError)
-      .mockResolvedValueOnce("first recovered");
-    const secondAttempt = vi
-      .fn()
-      .mockRejectedValueOnce(staleTokenError)
-      .mockResolvedValueOnce("second recovered");
-
-    await expect(
-      requestWithSessionRecovery({
-        ...baseOpts(pool, makeSession("stale-1")),
-        params: firstParams,
-        attempt: firstAttempt,
-      }),
-    ).resolves.toBe("first recovered");
-    await expect(
-      requestWithSessionRecovery({
-        ...baseOpts(pool, makeSession("stale-2")),
-        params: secondParams,
-        attempt: secondAttempt,
-      }),
-    ).resolves.toBe("second recovered");
-
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledTimes(1);
-    expect(secondParams.oauth_tokens?.access_token).toBe("new");
-    expect(secondParams.oauth_tokens?.refresh_token).toBe("refresh-2");
-    expect(pool.invalidateServerConnection).toHaveBeenCalledTimes(2);
-    expect(pool.invalidateServerConnection).toHaveBeenCalledWith(
-      "session-abc",
-      "server-1",
-      "user-1",
+  it("contains no pooled request or message-based OAuth recovery bypass", async () => {
+    for (const path of [
+      "./metamcp-proxy.ts",
+      "../../routers/public-metamcp/openapi/handlers.ts",
+    ]) {
+      const source = await readFile(new URL(path, import.meta.url), "utf8");
+      expect(source).not.toMatch(/\.client\.request\(/);
+      expect(source).not.toMatch(
+        /isRejectedOAuthToken|requestWithSessionRecovery/,
+      );
+      expect(source).not.toMatch(/Record<string, ConnectedClient>/);
+    }
+    const recovery = await readFile(
+      new URL("./list-handler-recovery.ts", import.meta.url),
+      "utf8",
+    ).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    expect(recovery).not.toMatch(
+      /isRejectedOAuthToken|tryRefreshUpstreamTokens/,
     );
-  });
-
-  it("rethrows non-recoverable errors without invalidating the pool", async () => {
-    const session = makeSession("stale");
-    const pool = makePool(undefined);
-    const boom = new Error("schema validation failed");
-    const attempt = vi.fn().mockRejectedValue(boom);
-
-    await expect(
-      requestWithSessionRecovery({ ...baseOpts(pool, session), attempt }),
-    ).rejects.toBe(boom);
-    expect(pool.invalidateServerConnection).not.toHaveBeenCalled();
-    expect(attempt).toHaveBeenCalledTimes(1);
-  });
-
-  it("throws a re-init error when no fresh session can be established", async () => {
-    const session = makeSession("stale");
-    const pool = makePool(undefined);
-    const attempt = vi.fn().mockRejectedValue(sessionLostError());
-
-    await expect(
-      requestWithSessionRecovery({ ...baseOpts(pool, session), attempt }),
-    ).rejects.toThrow(
-      /Failed to re-initialize session for server server-1 .* tools\/list/,
-    );
-    expect(attempt).toHaveBeenCalledTimes(1);
-  });
-
-  it("propagates the retry's failure when the fresh session also fails", async () => {
-    const stale = makeSession("stale");
-    const fresh = makeSession("fresh");
-    const pool = makePool(fresh);
-    const secondFailure = new Error("backend exploded after reconnect");
-    const attempt = vi
-      .fn()
-      .mockRejectedValueOnce(sessionLostError())
-      .mockRejectedValueOnce(secondFailure);
-
-    await expect(
-      requestWithSessionRecovery({ ...baseOpts(pool, stale), attempt }),
-    ).rejects.toBe(secondFailure);
-    expect(attempt).toHaveBeenCalledTimes(2);
   });
 });
