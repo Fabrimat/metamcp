@@ -116,6 +116,9 @@ export const createOriginalCallToolHandler = (): CallToolHandler => {
 
     for (const [serverUuid, params] of Object.entries(serverParams)) {
       if (params.name && sanitizeName(params.name) !== serverPrefix) continue;
+      // A configured matching name identifies the target before acquisition.
+      // Keep this sticky across executor retries once the SDK name matches too.
+      let targetIdentified = Boolean(params.name);
       try {
         const { requestOptions, deadlineAt } = await operationOptions();
         const result = await executeMcpOperation({
@@ -131,6 +134,7 @@ export const createOriginalCallToolHandler = (): CallToolHandler => {
             const serverName =
               params.name || client.getServerVersion()?.name || "";
             if (sanitizeName(serverName) !== serverPrefix) return undefined;
+            targetIdentified = true;
             return client.request(
               {
                 method: "tools/call",
@@ -147,6 +151,13 @@ export const createOriginalCallToolHandler = (): CallToolHandler => {
         });
         if (result) return result as CallToolResult;
       } catch (error) {
+        if (!targetIdentified) {
+          logger.error(
+            `Error identifying tool server candidate ${serverUuid}:`,
+            error,
+          );
+          continue;
+        }
         logger.error(
           `Error calling tool "${name}" through ${params.name || serverUuid}:`,
           error,

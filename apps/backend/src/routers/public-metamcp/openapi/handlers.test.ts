@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   stale: vi.fn(),
   replacement: vi.fn(),
   discard: vi.fn(),
+  getServers: vi.fn(),
 }));
 vi.mock("../../../db/index", () => ({ db: {}, pool: {} }));
 vi.mock("../../../lib/metamcp/operation-executor", async (original) => {
@@ -28,13 +29,7 @@ vi.mock("../../../lib/metamcp/mcp-server-pool", () => ({
   },
 }));
 vi.mock("../../../lib/metamcp/fetch-metamcp", () => ({
-  getMcpServers: async () => ({
-    server: {
-      uuid: "server",
-      name: "railway",
-      type: "STDIO",
-    } as ServerParameters,
-  }),
+  getMcpServers: h.getServers,
 }));
 vi.mock("../../../lib/config.service", () => ({
   configService: {
@@ -70,6 +65,15 @@ const context = {
   sessionId: "session",
   endpointName: "test",
 };
+const serverParams = (uuid: string, name: string): ServerParameters => ({
+  uuid,
+  name,
+  type: "STDIO",
+  description: "",
+  stderr: "inherit",
+  created_at: "2026-09-30",
+  status: "active",
+});
 const client = (request: typeof h.stale) => ({
   client: {
     request,
@@ -109,7 +113,79 @@ describe("OpenAPI executor routing", () => {
     h.replacement.mockReset().mockResolvedValue(response);
     h.legacy.mockResolvedValue(client(h.stale));
     h.acquire.mockReset().mockResolvedValue(client(h.replacement));
+    h.getServers.mockResolvedValue({
+      server: serverParams("server", "railway"),
+    });
   });
+  it.each(["unavailable", "error"])(
+    "skips an unidentified candidate when acquisition is %s",
+    async (failure) => {
+      h.getServers.mockResolvedValue({
+        unknown: serverParams("unknown", ""),
+        target: serverParams("target", "railway"),
+      });
+      if (failure === "unavailable") h.acquire.mockResolvedValueOnce(undefined);
+      else h.acquire.mockRejectedValueOnce(new Error("connection reset"));
+
+      await expect(invoke("tools/call")).resolves.toMatchObject({
+        content: response.content,
+      });
+
+      expect(h.acquire.mock.calls.map(([, uuid]) => uuid)).toEqual([
+        "unknown",
+        "target",
+      ]);
+      expect(h.replacement).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          method: "tools/call",
+          params: expect.objectContaining({ name: "deploy" }),
+        }),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(h.stale).not.toHaveBeenCalled();
+      expect(h.discard).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["", "railway"])(
+    "propagates the target tool failure without trying another server (configured name=%s)",
+    async (name) => {
+      h.getServers.mockResolvedValue({
+        target: serverParams("target", name),
+        later: serverParams("later", "railway"),
+      });
+      h.acquire.mockResolvedValueOnce(client(h.stale));
+      h.stale.mockRejectedValueOnce(new Error("connection reset"));
+
+      await expect(invoke("tools/call")).rejects.toMatchObject({
+        failureCode: "temporary_upstream_failure",
+      });
+
+      expect(h.acquire.mock.calls.map(([, uuid]) => uuid)).toEqual(["target"]);
+      expect(h.stale).toHaveBeenCalledOnce();
+      expect(h.replacement).not.toHaveBeenCalled();
+      expect(h.discard).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["unavailable", "error"])(
+    "does not fall through when a configured target acquisition is %s",
+    async (failure) => {
+      h.getServers.mockResolvedValue({
+        target: serverParams("target", "railway"),
+        later: serverParams("later", "railway"),
+      });
+      if (failure === "unavailable") h.acquire.mockResolvedValueOnce(undefined);
+      else h.acquire.mockRejectedValueOnce(new Error("connection reset"));
+
+      await expect(invoke("tools/call")).rejects.toMatchObject({
+        failureCode: "temporary_upstream_failure",
+      });
+
+      expect(h.acquire.mock.calls.map(([, uuid]) => uuid)).toEqual(["target"]);
+      expect(h.stale).not.toHaveBeenCalled();
+      expect(h.replacement).not.toHaveBeenCalled();
+    },
+  );
   it.each([
     ["tools/list", true],
     ["tools/call", false],
