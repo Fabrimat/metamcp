@@ -5,7 +5,11 @@ import type {
   Transport,
   TransportSendOptions,
 } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import {
+  isJSONRPCRequest,
+  type JSONRPCMessage,
+  type RequestId,
+} from "@modelcontextprotocol/sdk/types.js";
 import type { ServerParameters } from "@repo/zod-types";
 
 import type {
@@ -101,6 +105,8 @@ type Binding = {
   delegate: Transport;
   prepared: PreparedCredential;
   unregister?: () => void;
+  activeSends: number;
+  pendingRequests: Set<RequestId>;
 };
 
 /** Stable protocol facade: method names never participate in auth decisions. */
@@ -108,6 +114,8 @@ export class CredentialAwareHttpTransport implements Transport {
   private binding?: Binding;
   private pending?: Binding;
   private constructingUnregister?: () => void;
+  private readonly draining = new Set<Binding>();
+  private readonly cancellation = new AbortController();
   private closed = false;
   private readonly disposed = new WeakSet<Transport>();
   private lifecycle: Promise<unknown> = Promise.resolve();
@@ -128,6 +136,7 @@ export class CredentialAwareHttpTransport implements Transport {
     private readonly registry: CredentialTransportRegistry,
     private readonly createDelegate: (
       prepared: PreparedCredential,
+      state: { sessionId?: string },
     ) => Promise<Transport>,
   ) {}
 
@@ -154,7 +163,9 @@ export class CredentialAwareHttpTransport implements Transport {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    const bindings = [this.binding, this.pending];
+    this.cancellation.abort();
+    const bindings = [this.binding, this.pending, ...this.draining];
+    this.draining.clear();
     this.binding = undefined;
     this.pending = undefined;
     this.constructingUnregister?.();
@@ -168,6 +179,58 @@ export class CredentialAwareHttpTransport implements Transport {
 
   private requireOpen(): void {
     if (this.closed) throw new OAuthExecutionError("reauthorization_required");
+  }
+
+  private async cancellable<T>(work: Promise<T>): Promise<T> {
+    let onAbort!: () => void;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      onAbort = () =>
+        reject(new OAuthExecutionError("reauthorization_required"));
+      this.cancellation.signal.addEventListener("abort", onAbort, {
+        once: true,
+      });
+      if (this.closed) onAbort();
+    });
+    try {
+      return await Promise.race([work, cancelled]);
+    } finally {
+      this.cancellation.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private async drain(binding: Binding): Promise<void> {
+    if (
+      !this.draining.has(binding) ||
+      binding.activeSends ||
+      binding.pendingRequests.size
+    )
+      return;
+    this.draining.delete(binding);
+    binding.unregister?.();
+    await this.dispose(binding.delegate);
+  }
+
+  private async sendOn(
+    binding: Binding,
+    message: JSONRPCMessage,
+    options?: TransportSendOptions,
+  ): Promise<void> {
+    const requestId = isJSONRPCRequest(message) ? message.id : undefined;
+    if (requestId !== undefined) binding.pendingRequests.add(requestId);
+    binding.activeSends++;
+    try {
+      await this.cancellable(
+        options === undefined
+          ? binding.delegate.send(message)
+          : binding.delegate.send(message, options),
+      );
+    } catch (error) {
+      if (requestId !== undefined) binding.pendingRequests.delete(requestId);
+      throw error;
+    } finally {
+      binding.activeSends--;
+      await this.drain(binding);
+    }
   }
 
   private async dispose(delegate: Transport): Promise<void> {
@@ -189,8 +252,7 @@ export class CredentialAwareHttpTransport implements Transport {
         const binding = await this.ensureDelegate(observed, attempt === 0);
         this.requireOpen();
         if (message) {
-          if (options === undefined) await binding.delegate.send(message);
-          else await binding.delegate.send(message, options);
+          await this.sendOn(binding, message, options);
         }
         return;
       } catch (raw) {
@@ -273,12 +335,14 @@ export class CredentialAwareHttpTransport implements Transport {
     // own generation when another in-flight request rotates the delegate.
     const work = this.lifecycle.then(async () => {
       this.requireOpen();
-      const prepared = await this.manager.prepare({
-        params: this.target.params,
-        deadlineAt: this.target.deadlineAt,
-        refreshWindowMs: this.target.refreshWindowMs,
-        allowProactiveRefresh,
-      });
+      let prepared = await this.cancellable(
+        this.manager.prepare({
+          params: this.target.params,
+          deadlineAt: this.target.deadlineAt,
+          refreshWindowMs: this.target.refreshWindowMs,
+          allowProactiveRefresh,
+        }),
+      );
       observed.prepared = prepared;
       this.requireOpen();
       if (
@@ -299,25 +363,69 @@ export class CredentialAwareHttpTransport implements Transport {
       this.constructingUnregister = unregister;
       let delegate: Transport;
       try {
-        delegate = await this.createDelegate(prepared);
+        if (prepared.credentialUuid) {
+          // The first read may have completed after an invalidation that had
+          // no registered owner yet. Re-read under registry ownership before
+          // any construction or credential-bearing network operation.
+          const canonical = await this.cancellable(
+            this.manager.prepare({
+              params: this.target.params,
+              deadlineAt: this.target.deadlineAt,
+              refreshWindowMs: this.target.refreshWindowMs,
+              allowProactiveRefresh: false,
+            }),
+          );
+          if (canonical.credentialUuid !== prepared.credentialUuid)
+            throw new OAuthExecutionError("reauthorization_required");
+          prepared = canonical;
+          observed.prepared = canonical;
+          this.requireOpen();
+        }
+        const creating = this.createDelegate(prepared, {
+          sessionId: this.binding?.delegate.sessionId,
+        });
+        // A factory need not support cancellation; dispose any late result.
+        void creating
+          .then((late) => (this.closed ? this.dispose(late) : undefined))
+          .catch(() => {});
+        delegate = await this.cancellable(creating);
       } catch (error) {
         unregister?.();
         this.constructingUnregister = undefined;
         throw error;
       }
       this.constructingUnregister = undefined;
-      const replacement: Binding = { delegate, prepared, unregister };
+      const replacement: Binding = {
+        delegate,
+        prepared,
+        unregister,
+        activeSends: 0,
+        pendingRequests: new Set(),
+      };
       if (this.closed) {
         await this.dispose(delegate);
         this.requireOpen();
       }
       this.pending = replacement;
       delegate.onmessage = (message, extra) => {
-        if (this.binding === replacement || this.pending === replacement)
+        if (
+          this.binding === replacement ||
+          this.pending === replacement ||
+          this.draining.has(replacement)
+        ) {
+          if (
+            !("method" in message) &&
+            "id" in message &&
+            message.id !== undefined
+          )
+            replacement.pendingRequests.delete(message.id);
           this.onmessage?.(message, extra);
+          void this.drain(replacement);
+        }
       };
       delegate.onerror = (error) => {
-        if (this.binding === replacement) this.onerror?.(safeError(error));
+        if (this.binding === replacement || this.draining.has(replacement))
+          this.onerror?.(safeError(error));
       };
       delegate.onclose = () => {
         if (this.binding === replacement) void this.close();
@@ -325,7 +433,7 @@ export class CredentialAwareHttpTransport implements Transport {
       if (this.protocolVersion)
         delegate.setProtocolVersion?.(this.protocolVersion);
       try {
-        await delegate.start();
+        await this.cancellable(delegate.start());
         this.requireOpen();
       } catch (error) {
         replacement.unregister?.();
@@ -336,11 +444,13 @@ export class CredentialAwareHttpTransport implements Transport {
       const previous = this.binding;
       this.binding = replacement;
       this.pending = undefined;
-      previous?.unregister?.();
-      if (previous) await this.dispose(previous.delegate);
+      if (previous) {
+        this.draining.add(previous);
+        await this.drain(previous);
+      }
       return replacement;
     });
     this.lifecycle = work.catch(() => {});
-    return work;
+    return this.cancellable(work);
   }
 }

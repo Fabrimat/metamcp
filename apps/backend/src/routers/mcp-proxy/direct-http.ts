@@ -1,6 +1,9 @@
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type {
+  FetchLike,
+  Transport,
+} from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { ServerParameters } from "@repo/zod-types";
 import type { Request } from "express";
 import { z } from "zod";
@@ -64,6 +67,7 @@ export async function createDirectHttpTransport(
         }),
       }),
   });
+  let receiveChannelOpened = false;
   const transport = new CredentialAwareHttpTransport(
     {
       params,
@@ -79,34 +83,52 @@ export async function createDirectHttpTransport(
     new CredentialManager({ refreshCoordinator: coordinator }),
     coordinator,
     credentialTransportRegistry,
-    async (prepared) => {
-      const authenticatedFetch = createAuthenticatedFetch(
+    async (prepared, state) => {
+      const canonicalFetch = createAuthenticatedFetch(
         url,
         prepared,
         server.headers ?? {},
       );
-      return server.type === "SSE"
-        ? new SSEClientTransport(url, {
-            fetch: authenticatedFetch,
-            eventSourceInit: {
-              fetch: async (input, init) => {
-                try {
-                  return await authenticatedFetch(input, init);
-                } catch (error) {
-                  // EventSource drops structured fields on rejected fetches.
-                  // Preserve only the safe status; the original body has already
-                  // been cancelled by our credential boundary.
-                  if (
-                    error instanceof OAuthExecutionError &&
-                    error.diagnostic.httpStatus === 401
-                  )
-                    return new Response(null, { status: 401 });
-                  throw error;
-                }
-              },
+      const authenticatedFetch: FetchLike = async (input, init) => {
+        if ((init?.method ?? "GET").toUpperCase() === "GET")
+          receiveChannelOpened = true;
+        return canonicalFetch(input, init);
+      };
+      if (server.type === "SSE")
+        return new SSEClientTransport(url, {
+          fetch: authenticatedFetch,
+          eventSourceInit: {
+            fetch: async (input, init) => {
+              try {
+                return await authenticatedFetch(input, init);
+              } catch (error) {
+                // EventSource drops structured fields on rejected fetches.
+                // Preserve only the safe status; the original body has already
+                // been cancelled by our credential boundary.
+                if (
+                  error instanceof OAuthExecutionError &&
+                  error.diagnostic.httpStatus === 401
+                )
+                  return new Response(null, { status: 401 });
+                throw error;
+              }
             },
-          })
-        : new StreamableHTTPClientTransport(url, { fetch: authenticatedFetch });
+          },
+        });
+      const delegate = new StreamableHTTPClientTransport(url, {
+        fetch: authenticatedFetch,
+        sessionId: state.sessionId,
+      });
+      if (state.sessionId && receiveChannelOpened) {
+        const start = delegate.start.bind(delegate);
+        delegate.start = async () => {
+          await start();
+          // Public SDK API opens the session's GET receive channel without
+          // replaying initialize or any previously accepted operation.
+          await delegate.resumeStream("");
+        };
+      }
+      return delegate;
     },
   );
   try {

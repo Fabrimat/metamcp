@@ -130,7 +130,7 @@ function harness(statuses: number[] = []) {
   })[] = [];
   let configureDelegate: (
     delegate: (typeof delegates)[number],
-  ) => void = () => {};
+  ) => void | Promise<void> = () => {};
   const transport = new CredentialAwareHttpTransport(
     {
       params,
@@ -168,8 +168,8 @@ function harness(statuses: number[] = []) {
         }),
         setProtocolVersion: vi.fn(),
       };
-      configureDelegate(delegate);
       delegates.push(delegate);
+      await configureDelegate(delegate);
       return delegate;
     },
   );
@@ -207,7 +207,8 @@ describe("credential-aware direct forwarding", () => {
       await h.transport.start();
       await h.transport.send(message);
       expect(h.wire).toEqual([{ token: "Bearer canonical-4", message }]);
-      expect(h.prepare).toHaveBeenCalledTimes(2);
+      // Initial preparation + registry-owned canonical barrier + send check.
+      expect(h.prepare).toHaveBeenCalledTimes(3);
       expect(h.delegates).toHaveLength(1);
     },
   );
@@ -410,6 +411,70 @@ describe("credential-aware direct forwarding", () => {
     expect(h.transport.sessionId).toBeUndefined();
     expect(required(h.delegates[0]).close).toHaveBeenCalledTimes(1);
     expect(required(h.delegates[0]).start).not.toHaveBeenCalled();
+  });
+
+  it.each(["REVOKED", "ROTATED"])(
+    "revalidates a first prepare snapshot after missed %s invalidation",
+    async (state) => {
+      const h = harness();
+      const stale = await h.manager.prepare({
+        params: h.params,
+        deadlineAt: Date.now() + 1000,
+        refreshWindowMs: 60_000,
+      });
+      let release!: (value: typeof stale) => void;
+      h.prepare.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      const pending = h.transport.start();
+      await Promise.resolve();
+      h.setCanonical(
+        state === "REVOKED"
+          ? { ...credential(5), authorization_state: "REVOKED", tokens: null }
+          : credential(5),
+      );
+      await h.registry.invalidate("credential-a");
+      release(stale);
+      if (state === "REVOKED") {
+        await expect(pending).rejects.toMatchObject({
+          failureCode: "reauthorization_required",
+        });
+        expect(h.delegates).toHaveLength(0);
+      } else {
+        await pending;
+        await h.transport.send(required(directMessages[5]));
+        expect(h.wire.at(-1)?.token).toBe("Bearer canonical-5");
+        expect(h.delegates).toHaveLength(1);
+      }
+    },
+  );
+
+  it("cancels construction promptly and disposes the factory's late result", async () => {
+    const h = harness();
+    let release!: () => void;
+    h.setDelegateSetup(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const pending = h.transport.start().then(
+      () => "published",
+      (error: unknown) => error,
+    );
+    await vi.waitFor(() => expect(h.delegates).toHaveLength(1));
+    await h.registry.invalidate("credential-a");
+    expect(await pending).toMatchObject({
+      failureCode: "reauthorization_required",
+    });
+    expect(required(h.delegates[0]).start).not.toHaveBeenCalled();
+    release();
+    await vi.waitFor(() =>
+      expect(required(h.delegates[0]).close).toHaveBeenCalledTimes(1),
+    );
+    expect(h.transport.sessionId).toBeUndefined();
   });
 
   it("deduplicates concurrent 401 recovery and retains both messages", async () => {

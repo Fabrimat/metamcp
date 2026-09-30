@@ -36,11 +36,42 @@ import {
   oauthSessionsRepository,
 } from "../../db/repositories";
 import mcpProxy from "../../lib/mcp-proxy";
+import { credentialTransportRegistry } from "../../lib/oauth-upstream/credential-transport-registry";
 import { OAuthExecutionError } from "../../lib/oauth-upstream/oauth-errors";
 import { oauthImplementations } from "../../trpc/oauth.impl";
 import { createTransport } from "./server";
 
 const uuid = "00000000-0000-4000-8000-000000000003";
+
+function directFixture(type: "SSE" | "STREAMABLE_HTTP") {
+  vi.mocked(mcpServersRepository.findByUuid).mockResolvedValue({
+    uuid,
+    name: "server",
+    type,
+    user_id: "user-a",
+    url: "https://mcp.example/mcp",
+    headers: {},
+  } as never);
+  let generation = 4;
+  sessions.findCredential.mockImplementation(async () => ({
+    uuid: "credential-lifecycle",
+    mcp_server_uuid: uuid,
+    user_id: "user-a",
+    authorization_state: "AUTHORIZED",
+    token_generation: generation,
+    tokens: { access_token: `token-${generation}`, token_type: "Bearer" },
+  }));
+  return {
+    rotate: () => {
+      generation++;
+    },
+    create: () =>
+      createTransport({
+        user: { id: "user-a" },
+        query: { transportType: type, mcp_server_uuid: uuid },
+      } as unknown as Request),
+  };
+}
 
 describe("direct Inspector proxy persisted OAuth", () => {
   beforeEach(() => {
@@ -54,6 +85,236 @@ describe("direct Inspector proxy persisted OAuth", () => {
     process.env.APP_URL = "https://metamcp.example";
   });
   afterEach(() => vi.restoreAllMocks());
+
+  it("preserves the real HTTP session and reopens its receive channel after rotation", async () => {
+    const h = directFixture("STREAMABLE_HTTP");
+    const requests: {
+      method: string;
+      session: string | null;
+      token: string | null;
+    }[] = [];
+    const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      requests.push({
+        method: init?.method ?? "GET",
+        session: headers.get("mcp-session-id"),
+        token: headers.get("authorization"),
+      });
+      if (init?.method === "GET")
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              streams.push(controller);
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      const message = JSON.parse(String(init?.body));
+      if (message.method === "notifications/initialized")
+        return new Response(null, { status: 202 });
+      return Response.json(
+        { jsonrpc: "2.0", id: message.id, result: {} },
+        {
+          headers:
+            message.method === "initialize"
+              ? { "mcp-session-id": "session-a" }
+              : {},
+        },
+      );
+    });
+    const transport = await h.create();
+    const onmessage = vi.fn();
+    transport.onmessage = onmessage;
+    try {
+      await transport.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {},
+      });
+      transport.setProtocolVersion?.("2025-03-26");
+      await transport.send({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      });
+      await vi.waitFor(() => expect(streams).toHaveLength(1));
+      h.rotate();
+      await transport.send({ jsonrpc: "2.0", id: 2, method: "vendor/future" });
+      expect(transport.sessionId).toBe("session-a");
+      expect(requests.at(-1)).toEqual({
+        method: "POST",
+        session: "session-a",
+        token: "Bearer token-5",
+      });
+      expect(requests.filter((request) => request.method === "GET")).toEqual([
+        { method: "GET", session: "session-a", token: "Bearer token-4" },
+        { method: "GET", session: "session-a", token: "Bearer token-5" },
+      ]);
+      streams
+        .at(-1)
+        ?.enqueue(
+          new TextEncoder().encode(
+            'data: {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"file:///a"}}\n\n',
+          ),
+        );
+      await vi.waitFor(() =>
+        expect(onmessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            method: "notifications/resources/updated",
+          }),
+          undefined,
+        ),
+      );
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it("keeps initialized-before-GET ordering when rotation follows initialize", async () => {
+    const h = directFixture("STREAMABLE_HTTP");
+    let initialized = false;
+    const events: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      if (init?.method === "GET") {
+        events.push("GET");
+        return new Response(null, { status: initialized ? 405 : 400 });
+      }
+      const message = JSON.parse(String(init?.body));
+      events.push(message.method);
+      if (message.method === "notifications/initialized") {
+        initialized = true;
+        return new Response(null, { status: 202 });
+      }
+      return Response.json(
+        { jsonrpc: "2.0", id: message.id, result: {} },
+        { headers: { "mcp-session-id": "session-a" } },
+      );
+    });
+    const transport = await h.create();
+    try {
+      await transport.send({ jsonrpc: "2.0", id: 1, method: "initialize" });
+      h.rotate();
+      await transport.send({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      });
+      await vi.waitFor(() =>
+        expect(events).toEqual([
+          "initialize",
+          "notifications/initialized",
+          "GET",
+        ]),
+      );
+      expect(transport.sessionId).toBe("session-a");
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it.each(["application/json", "text/event-stream"])(
+    "drains an accepted real %s response across generation replacement",
+    async (contentType) => {
+      const h = directFixture("STREAMABLE_HTTP");
+      let finish: (() => void) | undefined;
+      let oldSignal: AbortSignal | null | undefined;
+      const posts: number[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        if (init?.method === "GET") return new Response(null, { status: 405 });
+        const message = JSON.parse(String(init?.body));
+        posts.push(message.id);
+        if (message.id === 2) {
+          oldSignal = init?.signal;
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                let finished = false;
+                finish = () => {
+                  if (finished) return;
+                  finished = true;
+                  const response = JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 2,
+                    result: { completed: true },
+                  });
+                  controller.enqueue(
+                    new TextEncoder().encode(
+                      contentType === "application/json"
+                        ? response
+                        : `data: ${response}\n\n`,
+                    ),
+                  );
+                  controller.close();
+                };
+              },
+            }),
+            { headers: { "content-type": contentType } },
+          );
+        }
+        return Response.json(
+          { jsonrpc: "2.0", id: message.id, result: {} },
+          {
+            headers: message.id === 1 ? { "mcp-session-id": "session-a" } : {},
+          },
+        );
+      });
+      const transport = await h.create();
+      const onmessage = vi.fn();
+      transport.onmessage = onmessage;
+      try {
+        await transport.send({ jsonrpc: "2.0", id: 1, method: "initialize" });
+        const pending = transport.send({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "long/operation",
+        });
+        await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+        h.rotate();
+        await transport.send({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "other/operation",
+        });
+        expect(oldSignal?.aborted).toBe(false);
+        finish?.();
+        await pending;
+        await vi.waitFor(() =>
+          expect(onmessage).toHaveBeenCalledWith(
+            { jsonrpc: "2.0", id: 2, result: { completed: true } },
+            undefined,
+          ),
+        );
+        await vi.waitFor(() => expect(oldSignal?.aborted).toBe(true));
+        expect(posts).toEqual([1, 2, 3]);
+      } finally {
+        finish?.();
+        await transport.close();
+      }
+    },
+  );
+
+  it("settles a real SSE start cancelled before its endpoint event", async () => {
+    const h = directFixture("SSE");
+    let signal: AbortSignal | null | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      signal = init?.signal;
+      return new Response(new ReadableStream(), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const pending = h.create().then(
+      () => "published",
+      (error: unknown) => error,
+    );
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    await credentialTransportRegistry.invalidate("credential-lifecycle");
+    const result = await Promise.race([
+      pending,
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 200)),
+    ]);
+    expect(result).toMatchObject({ failureCode: "reauthorization_required" });
+    expect(signal?.aborted).toBe(true);
+  });
 
   it.each(["SSE", "STREAMABLE_HTTP"] as const)(
     "connects %s after authorize/callback with only the authenticated user's persisted token",
