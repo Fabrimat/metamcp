@@ -87,6 +87,42 @@ function harness() {
 }
 
 describe("canonical credential preparation", () => {
+  it.each([10_000, -1])(
+    "canonicalizes a post-refresh token with expiry offset %s without another refresh",
+    async (offset) => {
+      const h = harness();
+      h.refreshCoordinator.refresh.mockResolvedValue({
+        kind: "refreshed",
+        credential: credential(),
+      });
+      h.repository.findCredential.mockResolvedValue(
+        credential({
+          tokens: {
+            access_token: "JUST_ROTATED",
+            refresh_token: "RT",
+            token_type: "Bearer",
+            expires_at: Date.now() + offset,
+          },
+        }),
+      );
+      const result = h.manager.prepare({
+        params: h.params,
+        deadlineAt: Date.now() + 1000,
+        refreshWindowMs: 60_000,
+        allowProactiveRefresh: false,
+      });
+      if (offset > 0)
+        await expect(result).resolves.toMatchObject({
+          params: { oauth_tokens: { access_token: "JUST_ROTATED" } },
+        });
+      else
+        await expect(result).rejects.toMatchObject({
+          failureCode: "temporary_upstream_failure",
+        });
+      expect(h.refreshCoordinator.refresh).not.toHaveBeenCalled();
+    },
+  );
+
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-29T12:00:00Z"));

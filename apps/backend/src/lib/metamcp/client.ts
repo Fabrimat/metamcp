@@ -7,26 +7,19 @@ import { ServerParameters } from "@repo/zod-types";
 
 import logger from "@/utils/logger";
 
-import { oauthSessionsRepository } from "../../db/repositories";
 import {
   credentialManager,
   type PreparedCredential,
 } from "../oauth-upstream/credential-manager";
-import { tryRefreshUpstreamTokens } from "../oauth-upstream/refresh-on-401";
-import { recoverFromPostAuthRace } from "../oauth-upstream/retry-post-auth";
-import { isUpstreamUnauthorizedError } from "../oauth-upstream/token-exchange";
 import { ProcessManagedStdioTransport } from "../stdio-transport/process-managed-transport";
 import { metamcpLogStore } from "./log-store";
+import {
+  executeWithOAuthRecovery,
+  type OperationRecoveryContext,
+} from "./operation-executor";
 import { serverErrorTracker } from "./server-error-tracker";
 import { resolveEnvVariables } from "./utils";
 
-const sleep = (time: number) =>
-  new Promise<void>((resolve) => setTimeout(() => resolve(), time));
-
-// Clock-skew buffer for the proactive-refresh gate below. Providers issue
-// short-lived access tokens; this bounds how early we refresh so a token
-// that is technically still valid but about to expire mid-handshake
-// doesn't get used to build a transport that immediately 401s/403s.
 const EXPIRY_REFRESH_BUFFER_MS = 60_000;
 
 export interface ConnectedClient {
@@ -42,6 +35,10 @@ export interface ConnectedClient {
 export interface ConnectionReservation {
   cancelled: boolean;
   close?: () => Promise<void>;
+  initialization?: {
+    deadlineAt: number;
+    invalidateOlder(generation: number): Promise<void>;
+  };
 }
 
 /**
@@ -186,41 +183,25 @@ export const connectMetaMcpClient = async (
   onProcessCrash?: (exitCode: number | null, signal: string | null) => void,
   preparedCredential?: PreparedCredential,
   reservation?: ConnectionReservation,
+  recoveryContext?: OperationRecoveryContext,
 ): Promise<ConnectedClient | undefined> => {
-  const waitFor = 5000;
-  // Pool acquisition can supply the preparation it just performed. Direct
-  // callers must canonicalize before constructing any HTTP transport.
-  const prepared =
-    preparedCredential ??
-    (serverParams.type === "STDIO"
-      ? { params: serverParams }
-      : await credentialManager.prepare({
-          params: serverParams,
-          deadlineAt: Date.now() + 30_000,
-          refreshWindowMs: EXPIRY_REFRESH_BUFFER_MS,
-        }));
-  serverParams = prepared.params;
-
-  // Get max attempts from server error tracker instead of hardcoding
-  const maxAttempts = await serverErrorTracker.getServerMaxAttempts(
-    serverParams.uuid,
-  );
-  let count = 0;
-  let retry = true;
-  let reactiveRefreshUsed = false;
-
-  logger.info(
-    `Connecting to server ${serverParams.name} (${serverParams.uuid}) with max attempts: ${maxAttempts}`,
-  );
-  metamcpLogStore.addLog(
-    serverParams.name,
-    "info",
-    `Connecting to server ${serverParams.uuid} with max attempts: ${maxAttempts}`,
-  );
+  const context = recoveryContext ?? {
+    deadlineAt: reservation?.initialization?.deadlineAt ?? Date.now() + 30_000,
+  };
+  let prepared = preparedCredential;
+  const prepare = async () => {
+    prepared = await credentialManager.prepare({
+      params: serverParams,
+      deadlineAt: context.deadlineAt,
+      refreshWindowMs: EXPIRY_REFRESH_BUFFER_MS,
+      allowProactiveRefresh: context.allowProactiveRefresh,
+    });
+    serverParams = prepared.params;
+  };
+  if (prepared) serverParams = prepared.params;
 
   // Build a fresh transport+client and run the SDK's initialize handshake.
-  // Owns its own cleanup-on-failure so the helper can be called multiple
-  // times in a single outer iteration (post-auth fast-retry path) without
+  // Owns its cleanup-on-failure so the recovery envelope can retry once without
   // leaking orphaned transports. Returns `undefined` only when
   // `createMetaMcpClient` declines to build a transport (non-retryable); a
   // server previously flagged ERROR is still attempted and self-heals on
@@ -231,7 +212,7 @@ export const connectMetaMcpClient = async (
     let cleanupAttempt: (() => Promise<void>) | undefined;
 
     try {
-      if (reservation?.cancelled) return undefined;
+      if (reservation?.cancelled || context.cancelled) return undefined;
       // Remember whether this server was previously flagged ERROR. We used to
       // return early here, which turned ERROR into a one-way trapdoor: a server
       // that had since recovered could never reconnect, so it could never clear
@@ -241,7 +222,7 @@ export const connectMetaMcpClient = async (
       const wasInErrorState = await serverErrorTracker.isServerInErrorState(
         serverParams.uuid,
       );
-      if (reservation?.cancelled) return undefined;
+      if (reservation?.cancelled || context.cancelled) return undefined;
 
       const result = createMetaMcpClient(serverParams);
       client = result.client;
@@ -265,6 +246,10 @@ export const connectMetaMcpClient = async (
       // Publish real cleanup before awaiting initialize. Registry invalidation
       // can now close this transport without waiting for the handshake promise.
       if (reservation) reservation.close = cleanupAttempt;
+      context.cancel = async () => {
+        if (reservation) reservation.cancelled = true;
+        await cleanupAttempt?.();
+      };
 
       // Set up process crash detection for STDIO transports BEFORE connecting
       if (transport instanceof ProcessManagedStdioTransport) {
@@ -295,8 +280,10 @@ export const connectMetaMcpClient = async (
         };
       }
 
-      await client.connect(transport);
-      if (reservation?.cancelled) {
+      await client.connect(transport, {
+        timeout: Math.max(1, context.deadlineAt - Date.now()),
+      });
+      if (reservation?.cancelled || context.cancelled) {
         await cleanupAttempt?.();
         return undefined;
       }
@@ -314,14 +301,14 @@ export const connectMetaMcpClient = async (
         );
         await serverErrorTracker.resetServerErrorState(serverParams.uuid);
       }
-      if (reservation?.cancelled) {
+      if (reservation?.cancelled || context.cancelled) {
         await cleanupAttempt?.();
         return undefined;
       }
       return {
         client: connectedClient,
-        credentialUuid: prepared.credentialUuid,
-        tokenGeneration: prepared.tokenGeneration,
+        credentialUuid: prepared?.credentialUuid,
+        tokenGeneration: prepared?.tokenGeneration,
         oauthUserId: serverParams.oauth_user_id,
         cleanup:
           cleanupAttempt ??
@@ -341,7 +328,7 @@ export const connectMetaMcpClient = async (
     } catch (error) {
       // Clean up transport/process on connection failure so this attempt
       // does not leave orphaned resources behind. Rethrow so the caller
-      // can decide whether to recover (fast retry / 401 refresh) or
+      // can decide whether to recover within the operation budget or
       // surface the failure.
       if (cleanupAttempt) {
         // Preserve the original handshake error if best-effort cleanup fails.
@@ -365,178 +352,30 @@ export const connectMetaMcpClient = async (
           // Client may not be fully initialized, ignore
         }
       }
-      if (reservation?.cancelled) return undefined;
+      if (reservation?.cancelled || context.cancelled) return undefined;
       throw error;
     }
   };
 
-  while (retry && !reservation?.cancelled) {
-    try {
-      const connected = await attemptConnect();
-      return connected;
-    } catch (error) {
-      if (reservation?.cancelled) return undefined;
-      metamcpLogStore.addLog(
-        "client",
-        "error",
-        `Error connecting to MetaMCP client (attempt ${count + 1}/${maxAttempts})`,
-      );
-
-      const isHttpServer =
-        serverParams.type === "SSE" || serverParams.type === "STREAMABLE_HTTP";
-
-      // Recovery cascade — ORDER IS LOAD-BEARING. Do not reorder without
-      // re-reading the rationale below.
-      //
-      //   refresh-on-401  →  post-auth race recovery  →  count++ / back-off
-      //
-      // Why this order:
-      //
-      //   - 401-refresh MUST run first. An expired access_token surfaces
-      //     as a 401 from the upstream during initialize; the refresh
-      //     helper rotates it server-side and `continue`s the outer
-      //     loop. The post-auth race branch's error matrix refuses 4xx
-      //     as a belt-and-braces second line of defence, but routing
-      //     401s through refresh-on-401 first is what actually fixes
-      //     the connection. If you swap the order, refresh stops
-      //     running and the connection just retries with the same dead
-      //     token until `maxAttempts` exhausts.
-      //
-      //   - Post-auth race recovery is second. It owns the narrow
-      //     symptom set (empty body / ECONNREFUSED / 5xx-with-empty-body)
-      //     that fires immediately after `exchangeToken` writes tokens.
-      //     The helper enforces a 10s window so chronically-broken
-      //     servers fall through to the outer back-off instead of
-      //     getting stuck in fast-retry loops.
-      //
-      //   - count++ / sleep(waitFor) is last. The 5s wait is too long
-      //     for the post-auth race (resolves in ~250ms) but is the
-      //     right cadence for anything else.
-      //
-      // 1. Refresh-on-401: if the upstream MCP server returned an
-      //    unauthorized response and we have a refresh_token on file, try
-      //    a server-to-server refresh once before counting this as a
-      //    retry. On success the next loop iteration rebuilds the
-      //    transport using the freshly-rotated access_token; on failure
-      //    we fall through.
-      if (
-        isHttpServer &&
-        !reactiveRefreshUsed &&
-        serverParams.oauth_user_id &&
-        serverParams.oauth_tokens?.refresh_token &&
-        isUpstreamUnauthorizedError(error)
-      ) {
-        reactiveRefreshUsed = true;
-        try {
-          const refresh = await tryRefreshUpstreamTokens(serverParams);
-          if (refresh.status === "refreshed" && refresh.tokens) {
-            serverParams.oauth_tokens = {
-              access_token: refresh.tokens.access_token,
-              token_type: refresh.tokens.token_type,
-              expires_in: refresh.tokens.expires_in,
-              // Without this, the cached ServerParameters this reactive
-              // path mutates in place (McpServerPool.serverParamsCache)
-              // would lose its expires_at after the FIRST 401-refresh,
-              // silently disabling the proactive gate above for that
-              // cached instance's later reconnects.
-              expires_at: refresh.tokens.expires_at,
-              scope:
-                typeof refresh.tokens.scope === "string"
-                  ? refresh.tokens.scope
-                  : undefined,
-              refresh_token:
-                typeof refresh.tokens.refresh_token === "string"
-                  ? refresh.tokens.refresh_token
-                  : undefined,
-            };
-            logger.info(
-              `[oauth] upstream 401 refreshed; retrying — server=${serverParams.uuid}`,
-            );
-            // Refresh is the recovery, not a backoff-worthy failure.
-            continue;
-          }
-          logger.warn(
-            `[oauth] upstream 401 refresh did not recover — server=${serverParams.uuid} ` +
-              `status=${refresh.status}${refresh.error ? ` error=${refresh.error}` : ""}`,
-          );
-        } catch {
-          logger.error(
-            `[oauth] upstream 401 refresh threw — server=${serverParams.uuid}`,
-          );
-        }
-      }
-
-      // Authentication failures are terminal after the single refresh/retry,
-      // regardless of the general connection backoff configuration.
-      if (isHttpServer && isUpstreamUnauthorizedError(error)) return undefined;
-
-      // 2. Post-auth race recovery (issue #298): if tokens were issued
-      //    recently AND the failure matches the empirical post-auth
-      //    symptom set (empty body / ECONNREFUSED / 5xx-with-empty-body),
-      //    the upstream is likely still wiring up its per-session state.
-      //    Retry the handshake with short exponential backoff before
-      //    counting against `maxAttempts`. The helper enforces both the
-      //    window check AND the error matrix; we do not need to re-check
-      //    here. The 401-refresh branch above runs first so a real auth
-      //    failure (4xx) is not caught here — the helper itself also
-      //    refuses 4xx-status errors as a second line of defence.
-      if (isHttpServer) {
-        try {
-          const session = serverParams.oauth_user_id
-            ? await oauthSessionsRepository.findByMcpServerAndUser(
-                serverParams.uuid,
-                serverParams.oauth_user_id,
-              )
-            : undefined;
-          // Approximation. `oauth_sessions.updated_at` is bumped by every
-          // write to the row — token upserts (the signal we care about),
-          // `state()` seeding `expected_state`, the post-success
-          // clearExpectedState, and code_verifier writes. After any of
-          // those, a network blip within 10s falsely triggers up to 3
-          // fast retries. Cost: ~1.75s of harmless backoff. The helper's
-          // narrow error matrix still refuses terminal failures, so the
-          // approximation cannot cause runaway retries on a real outage.
-          // A precise `tokens_issued_at` column would be a follow-up.
-          const tokensRecentlyTouchedAt =
-            session?.tokens && session.updated_at
-              ? new Date(session.updated_at)
-              : null;
-          const recovery = await recoverFromPostAuthRace(attemptConnect, {
-            initialError: error,
-            tokensIssuedAt: tokensRecentlyTouchedAt,
-          });
-          if (recovery.kind === "succeeded") {
-            logger.info(
-              `[oauth] post-auth race recovered — server=${serverParams.uuid}`,
-            );
-            // recovery.value is undefined only when attemptConnect saw
-            // the server flip to ERROR state mid-retry; treat as terminal.
-            return recovery.value ?? undefined;
-          }
-          if (recovery.kind === "exhausted") {
-            logger.warn(
-              `[oauth] post-auth race recovery exhausted — server=${serverParams.uuid} ` +
-                `attempts=${recovery.attempts}`,
-            );
-            // Fall through to count++ — the outer loop's longer backoff
-            // gives the upstream more time before we surrender entirely.
-          }
-          // recovery.kind === "skipped" → out-of-window or non-retryable;
-          // no log line here, fall through to the normal retry path.
-        } catch {
-          logger.error(
-            `[oauth] post-auth race recovery threw — server=${serverParams.uuid}`,
-          );
-        }
-      }
-
-      count++;
-      retry = count < maxAttempts;
-      if (retry) {
-        await sleep(waitFor);
-      }
-    }
+  const initialize = async () => {
+    context.observed = prepared;
+    return attemptConnect();
+  };
+  // A pooled envelope owns initialize failures and the observed generation.
+  if (recoveryContext) {
+    if (!prepared) await prepare();
+    return initialize();
   }
-
-  return undefined;
+  let first = true;
+  return executeWithOAuthRecovery({
+    params: serverParams,
+    context,
+    retryOnTransportLoss: true,
+    invalidateOlder: reservation?.initialization?.invalidateOlder,
+    attempt: async () => {
+      if (!first || !prepared) await prepare();
+      first = false;
+      return initialize();
+    },
+  });
 };

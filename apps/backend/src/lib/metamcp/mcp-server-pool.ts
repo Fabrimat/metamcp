@@ -16,6 +16,10 @@ import {
 } from "./client";
 import { serverRequiresForwardedHeaders } from "./header-forwarding";
 import { metamcpLogStore } from "./log-store";
+import {
+  executeMcpOperation,
+  type OperationRecoveryContext,
+} from "./operation-executor";
 import { serverErrorTracker } from "./server-error-tracker";
 
 const CONNECTION_KEY_SEPARATOR = "\u0000";
@@ -251,6 +255,7 @@ export class McpServerPool {
     params: ServerParameters,
     namespaceUuid: string | undefined,
     deadlineAt: number,
+    recoveryContext?: OperationRecoveryContext,
   ): Promise<ConnectedClient | undefined> {
     if (this.administrativeInvalidations.has(serverUuid)) {
       logger.warn(
@@ -266,6 +271,7 @@ export class McpServerPool {
             params,
             deadlineAt,
             refreshWindowMs: 60_000,
+            allowProactiveRefresh: recoveryContext?.allowProactiveRefresh,
           });
     params = prepared.params;
     if (prepared.tokenGeneration !== undefined && params.oauth_user_id) {
@@ -284,6 +290,7 @@ export class McpServerPool {
           params,
           namespaceUuid,
           deadlineAt,
+          recoveryContext,
         );
       }
     }
@@ -315,6 +322,8 @@ export class McpServerPool {
     if (!serverRequiresForwardedHeaders(params)) {
       const idleClient = this.idleSessions[cacheKey];
       if (idleClient && this.isConnectionAvailable(idleClient)) {
+        // Health checks borrow the idle connection without consuming its slot.
+        if (recoveryContext?.healthCheck) return idleClient;
         // Convert idle session to active session
         delete this.idleSessions[cacheKey];
         this.activeSessions[sessionId][cacheKey] = idleClient;
@@ -355,6 +364,8 @@ export class McpServerPool {
       params,
       namespaceUuid,
       prepared,
+      recoveryContext,
+      deadlineAt,
     );
     if (!newClient) {
       // Creation has another async fence (also used by idle creation). A newer
@@ -370,6 +381,7 @@ export class McpServerPool {
           params,
           namespaceUuid,
           deadlineAt,
+          recoveryContext,
         );
       }
       return undefined;
@@ -388,6 +400,7 @@ export class McpServerPool {
         params,
         namespaceUuid,
         deadlineAt,
+        recoveryContext,
       );
     }
 
@@ -446,6 +459,8 @@ export class McpServerPool {
     params: ServerParameters,
     namespaceUuid?: string,
     preparedCredential?: PreparedCredential,
+    recoveryContext?: OperationRecoveryContext,
+    deadlineAt = recoveryContext?.deadlineAt ?? Date.now() + 30_000,
   ): Promise<ConnectedClient | undefined> {
     // Check connection limit before attempting to create
     if (!this.canCreateConnection()) {
@@ -470,7 +485,7 @@ export class McpServerPool {
         ? { params }
         : await credentialManager.prepare({
             params,
-            deadlineAt: Date.now() + 30_000,
+            deadlineAt,
             refreshWindowMs: 60_000,
           }));
     params = prepared.params;
@@ -491,6 +506,17 @@ export class McpServerPool {
     // during initialize also fences the transport when it finishes later.
     const reservation: ConnectionReservation & { client?: ConnectedClient } = {
       cancelled: false,
+      initialization: {
+        deadlineAt,
+        invalidateOlder: async (generation) => {
+          if (params.oauth_user_id)
+            await this.invalidateCredentialConnections(
+              params.uuid,
+              params.oauth_user_id,
+              generation,
+            );
+        },
+      },
     };
     const unregister =
       params.type !== "STDIO" && prepared.credentialUuid
@@ -543,6 +569,7 @@ export class McpServerPool {
         },
         prepared,
         reservation,
+        recoveryContext,
       );
     } catch (error) {
       unregister();
@@ -589,6 +616,12 @@ export class McpServerPool {
     for (const [key, value] of Object.entries(this.idleSessions)) {
       if (value === client) delete this.idleSessions[key];
     }
+  }
+
+  /** Remove every owner of a failed transport before an operation reacquires. */
+  async discardConnection(client: ConnectedClient): Promise<void> {
+    this.detachClient(client);
+    await client.cleanup();
   }
 
   private isStaleCredential(
@@ -1468,10 +1501,27 @@ export class McpServerPool {
       const serverUuid = serverUuidFromConnectionKey(cacheKey);
       const client = this.idleSessions[cacheKey];
       if (!client) continue;
+      const params = this.serverParamsCache[cacheKey];
+      if (!params) continue;
+      const sessionId = `health:${crypto.randomUUID()}`;
+      const deadlineAt = Date.now() + 5000;
 
       try {
-        // Ping with a 5-second timeout
-        await client.client.ping({ timeout: 5000 });
+        await executeMcpOperation(
+          {
+            operation: "ping",
+            sessionId,
+            serverUuid,
+            params,
+            deadlineAt,
+            retryOnTransportLoss: true,
+            attempt: (connected) =>
+              connected.client.ping({
+                timeout: Math.max(1, deadlineAt - Date.now()),
+              }),
+          },
+          { pool: this, healthCheck: true },
+        );
       } catch {
         logger.warn(
           `Idle session health check failed for server ${serverUuid}, recreating...`,
@@ -1483,7 +1533,8 @@ export class McpServerPool {
         } catch {
           // Already dead, ignore cleanup errors
         }
-        delete this.idleSessions[cacheKey];
+        if (this.idleSessions[cacheKey] === client)
+          delete this.idleSessions[cacheKey];
 
         // Reset error state so we can retry
         await serverErrorTracker.resetServerErrorState(serverUuid);
@@ -1493,6 +1544,9 @@ export class McpServerPool {
         if (params) {
           this.createIdleSessionAsync(serverUuid, params);
         }
+      } finally {
+        // Recovery can create an active replacement; return it to idle ownership.
+        await this.cleanupSession(sessionId);
       }
     }
 

@@ -67,6 +67,8 @@ export class CredentialManager {
     params: ServerParameters;
     deadlineAt: number;
     refreshWindowMs: number;
+    /** A reactive retry canonicalizes and validates without rotating again. */
+    allowProactiveRefresh?: boolean;
   }): Promise<PreparedCredential> {
     const { params, deadlineAt, refreshWindowMs } = input;
     if (params.type === "STDIO" || !params.oauth_user_id)
@@ -79,7 +81,11 @@ export class CredentialManager {
 
     // expires_at is MetaMCP's persisted epoch-millisecond field (withExpiresAt).
     const expiry = credential.tokens?.expires_at;
-    if (typeof expiry === "number" && expiry <= Date.now() + refreshWindowMs) {
+    if (
+      input.allowProactiveRefresh !== false &&
+      typeof expiry === "number" &&
+      expiry <= Date.now() + refreshWindowMs
+    ) {
       const coordinator =
         this.options.refreshCoordinator ??
         new OAuthRefreshCoordinator({

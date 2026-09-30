@@ -4,12 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
 import { ConnectedClient, connectMetaMcpClient } from "./client";
 import { McpServerPool } from "./mcp-server-pool";
+import { executeMcpOperation } from "./operation-executor";
 
 vi.mock("../config.service", () => ({
   configService: { getSessionLifetime: vi.fn().mockResolvedValue(null) },
 }));
 vi.mock("./client", () => ({ connectMetaMcpClient: vi.fn() }));
-vi.mock("./server-error-tracker", () => ({ serverErrorTracker: {} }));
+vi.mock("./server-error-tracker", () => ({
+  serverErrorTracker: {
+    resetServerErrorState: vi.fn().mockResolvedValue(undefined),
+    isServerInErrorState: vi.fn().mockResolvedValue(false),
+  },
+}));
 const { prepare } = vi.hoisted(() => ({ prepare: vi.fn() }));
 vi.mock("../oauth-upstream/credential-manager", () => ({
   credentialManager: { prepare },
@@ -23,6 +29,112 @@ const makePool = () =>
   ) => McpServerPool)(1, 2, 2);
 
 const key = "server-1\u0000";
+
+describe("idle health credential-aware operations", () => {
+  it("discards a failed STDIO connection before replaying a safe operation", async () => {
+    const pool = makePool();
+    const first = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    const second = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second);
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STDIO",
+      command: "test",
+      forward_headers: { authorization: "forwarded" },
+    };
+    const attempt = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("connection reset"))
+      .mockResolvedValueOnce({ ok: true });
+    try {
+      await expect(
+        executeMcpOperation(
+          {
+            operation: "tools/list",
+            sessionId: "retry",
+            serverUuid: params.uuid,
+            params,
+            deadlineAt: Date.now() + 5000,
+            retryOnTransportLoss: true,
+            attempt,
+          },
+          { pool },
+        ),
+      ).resolves.toEqual({ ok: true });
+      expect(attempt.mock.calls[0][0]).toBe(first);
+      expect(attempt.mock.calls[1][0]).toBe(second);
+      expect(first.cleanup).toHaveBeenCalledTimes(1);
+    } finally {
+      await pool.cleanupAll();
+    }
+  });
+
+  it("prepares before ping and preserves the idle slot with a five-second deadline", async () => {
+    const pool = makePool();
+    const ping = vi.fn().mockResolvedValue({});
+    const idle = {
+      client: { ping },
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+    };
+    const state = pool as unknown as {
+      idleSessions: Record<string, ConnectedClient>;
+      serverParamsCache: Record<string, ServerParameters>;
+      checkIdleSessionHealth(): Promise<void>;
+    };
+    state.idleSessions[key] = idle;
+    state.serverParamsCache[key] = params;
+    prepare.mockReset().mockResolvedValue({ params });
+    const now = Date.now();
+    try {
+      await state.checkIdleSessionHealth();
+      expect(prepare).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          params,
+          deadlineAt: expect.any(Number),
+          refreshWindowMs: 60_000,
+        }),
+      );
+      const deadline = prepare.mock.calls[0][0].deadlineAt;
+      expect(deadline).toBeGreaterThanOrEqual(now + 5000);
+      expect(deadline).toBeLessThanOrEqual(Date.now() + 5000);
+      expect(prepare.mock.invocationCallOrder[0]).toBeLessThan(
+        ping.mock.invocationCallOrder[0],
+      );
+      expect(ping).toHaveBeenCalledExactlyOnceWith({
+        timeout: expect.any(Number),
+      });
+      expect(ping.mock.calls[0][0].timeout).toBeLessThanOrEqual(5000);
+      expect(state.idleSessions[key]).toBe(idle);
+      expect(pool.getPoolStatus()).toMatchObject({ active: 0, idle: 1 });
+    } finally {
+      await pool.cleanupAll();
+    }
+  });
+});
 
 describe("McpServerPool canonical generations", () => {
   const pools: McpServerPool[] = [];

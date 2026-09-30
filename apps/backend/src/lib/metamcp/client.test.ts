@@ -22,10 +22,15 @@ beforeEach(() => {
     .mockImplementation(async ({ params }) => ({ params: { ...params } }));
 });
 
-const tryRefreshUpstreamTokens = vi.fn();
-vi.mock("../oauth-upstream/refresh-on-401", () => ({
-  tryRefreshUpstreamTokens: (...args: unknown[]) =>
-    tryRefreshUpstreamTokens(...args),
+const { refresh, markTerminal } = vi.hoisted(() => ({
+  refresh: vi.fn(),
+  markTerminal: vi.fn(),
+}));
+vi.mock("../oauth-upstream/refresh-coordinator", () => ({
+  OAuthRefreshCoordinator: class {
+    refresh = refresh;
+    markTerminal = markTerminal;
+  },
 }));
 
 // Capture what createMetaMcpClient hands to the SDK transports so tests
@@ -82,6 +87,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
 import { connectMetaMcpClient } from "./client";
 import { McpServerPool } from "./mcp-server-pool";
+import { executeMcpOperation } from "./operation-executor";
 
 // The import above resolves, at runtime, to the mock class defined in the
 // vi.mock factory (same module instance createMetaMcpClient constructs
@@ -226,105 +232,256 @@ describe("canonical HTTP client preparation", () => {
   );
 });
 
-describe("connectMetaMcpClient — reactive 401-refresh cascade", () => {
-  it.each([1, 5])(
-    "bounds persistent 401 to one refresh and retry with maxAttempts=%s",
-    async (maxAttempts) => {
-      const { serverErrorTracker } = await import("./server-error-tracker");
-      const attempts = vi
-        .spyOn(serverErrorTracker, "getServerMaxAttempts")
-        .mockResolvedValue(maxAttempts);
-      // A third call succeeds solely to make an unbounded implementation terminate.
-      clientConnect
-        .mockRejectedValueOnce(new Error("HTTP 401"))
-        .mockRejectedValueOnce(new Error("HTTP 401"))
-        .mockResolvedValue(undefined);
-      tryRefreshUpstreamTokens.mockResolvedValue({
-        status: "refreshed",
-        tokens: {
-          access_token: "NEW",
-          refresh_token: "RT",
-          token_type: "Bearer",
-          expires_at: Date.now() + 30000,
-        },
+describe("initialization shares the operation recovery budget", () => {
+  it("invalidates older pool owners when initialization itself rotates the credential", async () => {
+    const params = makeServer({
+      oauth_user_id: "user-a",
+      forward_headers: { authorization: "forwarded" },
+    });
+    let reads = 0;
+    prepare.mockImplementation(async ({ params }) => ({
+      params,
+      credentialUuid: "credential-a",
+      tokenGeneration: ++reads < 3 ? 4 : 5,
+    }));
+    clientConnect
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(Object.assign(new Error(""), { status: 401 }))
+      .mockResolvedValueOnce(undefined);
+    const pool = makePool();
+    try {
+      const old = await pool.getSession("old", params.uuid, params);
+      expect(old).toBeDefined();
+      if (!old) throw new Error("expected connected client");
+      const cleanup = vi.spyOn(old, "cleanup");
+      const next = await pool.getSession("new", params.uuid, params);
+      expect(next?.tokenGeneration).toBe(5);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    } finally {
+      await pool.cleanupAll();
+    }
+  });
+
+  it("propagates a raw acquisition deadline to initialization", async () => {
+    vi.useFakeTimers();
+    const gate = deferred();
+    const started = deferred();
+    clientConnect.mockImplementation(() => {
+      started.resolve();
+      return gate.promise;
+    });
+    const params = makeServer({
+      forward_headers: { authorization: "forwarded" },
+    });
+    const pool = makePool();
+    let failure: unknown;
+    const acquisition = pool
+      .getCredentialAwareSession(
+        "deadline",
+        params.uuid,
+        params,
+        undefined,
+        Date.now() + 50,
+      )
+      .catch((error) => {
+        failure = error;
       });
+    try {
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(51);
+      expect(failure).toMatchObject({ failureCode: "timeout" });
+    } finally {
+      gate.resolve();
+      await acquisition;
+      await pool.cleanupAll();
+      vi.useRealTimers();
+    }
+  });
+
+  beforeEach(() => {
+    clientConnect.mockReset();
+    refresh.mockReset().mockResolvedValue({
+      kind: "refreshed",
+      credential: { uuid: "credential-a", token_generation: 5 },
+    });
+    markTerminal
+      .mockReset()
+      .mockResolvedValue({ kind: "terminal", error: new Error("terminal") });
+    MockStreamableHTTPClientTransport.instances.length = 0;
+    let generation = 4;
+    prepare.mockImplementation(async ({ params }) => ({
+      params: {
+        ...params,
+        oauth_tokens: {
+          access_token: "TOKEN_" + generation,
+          token_type: "Bearer",
+        },
+      },
+      credentialUuid: "credential-a",
+      tokenGeneration: generation++,
+    }));
+  });
+
+  it.each(["standalone", "pooled"] as const)(
+    "bounds %s initialize to one refresh and one retry",
+    async (mode) => {
+      const params = makeServer({
+        oauth_user_id: "user-a",
+        forward_headers: { authorization: "forwarded" },
+      });
+      const error = Object.assign(new Error(""), { status: 401 });
+      clientConnect.mockRejectedValue(error);
+      const pool = makePool();
       try {
-        expect(
-          await connectMetaMcpClient(
-            makeServer({
-              oauth_user_id: "user-1",
-              oauth_tokens: {
-                access_token: "OLD",
-                refresh_token: "RT",
-                token_type: "Bearer",
-              },
-            }),
-          ),
-        ).toBeUndefined();
+        const result =
+          mode === "standalone"
+            ? connectMetaMcpClient(params)
+            : executeMcpOperation(
+                {
+                  operation: "tools/list",
+                  sessionId: "test",
+                  serverUuid: params.uuid,
+                  params,
+                  deadlineAt: Date.now() + 5000,
+                  retryOnTransportLoss: true,
+                  attempt: vi.fn(),
+                },
+                { pool },
+              );
+        await expect(result).rejects.toBe(error);
+        expect(prepare).toHaveBeenCalledTimes(2);
         expect(clientConnect).toHaveBeenCalledTimes(2);
-        expect(tryRefreshUpstreamTokens).toHaveBeenCalledTimes(1);
+        expect(refresh).toHaveBeenCalledTimes(1);
+        // A freshly rotated short-lived token must not trigger a second proactive refresh.
+        expect(prepare.mock.calls[1][0].allowProactiveRefresh).toBe(false);
+        expect(markTerminal).toHaveBeenCalledWith(
+          expect.objectContaining({
+            observedGeneration: 5,
+            reason: "second_unauthorized",
+          }),
+        );
       } finally {
-        attempts.mockRestore();
+        await pool.cleanupAll();
       }
     },
   );
-  beforeEach(() => {
-    tryRefreshUpstreamTokens.mockReset();
-    clientConnect.mockReset();
-    MockStreamableHTTPClientTransport.instances.length = 0;
+
+  it("does not prepare twice before a pooled handshake and arbitrary call", async () => {
+    clientConnect.mockResolvedValue(undefined);
+    const params = makeServer({
+      oauth_user_id: "user-a",
+      forward_headers: { authorization: "forwarded" },
+    });
+    const pool = makePool();
+    const attempt = vi.fn().mockResolvedValue({ ok: true });
+    try {
+      await expect(
+        executeMcpOperation(
+          {
+            operation: "completion/complete",
+            sessionId: "test",
+            serverUuid: params.uuid,
+            params,
+            deadlineAt: Date.now() + 5000,
+            retryOnTransportLoss: false,
+            attempt,
+          },
+          { pool },
+        ),
+      ).resolves.toEqual({ ok: true });
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(clientConnect).toHaveBeenCalledTimes(1);
+      expect(attempt).toHaveBeenCalledTimes(1);
+    } finally {
+      await pool.cleanupAll();
+    }
   });
 
-  // Legacy reactive refresh remains until Task 6; preparation now owns a copy.
-  it("preserves refreshed expiry in local params without mutating the caller", async () => {
-    const NEW_EXPIRES_AT = Date.now() + 7200_000;
-    tryRefreshUpstreamTokens.mockResolvedValue({
-      status: "refreshed",
-      tokens: {
-        access_token: "NEW_AT",
-        token_type: "Bearer",
-        refresh_token: "RT2",
-        expires_at: NEW_EXPIRES_AT,
-      },
-    });
-
-    // First connect attempt fails with a 401 (isUpstreamUnauthorizedError
-    // recognises this); second attempt (after the reactive refresh)
-    // succeeds. expires_at is set far in the future so the PROACTIVE gate
-    // (tested above) never fires here — only the reactive cascade should
-    // call tryRefreshUpstreamTokens.
+  it("uses canonical refreshed tokens in initialization without mutating caller params", async () => {
     clientConnect
-      .mockRejectedValueOnce(new Error("HTTP 401: token expired"))
+      .mockRejectedValueOnce(Object.assign(new Error(""), { status: 401 }))
       .mockResolvedValueOnce(undefined);
-
-    const serverParams = makeServer({
-      oauth_user_id: "user-1",
-      oauth_tokens: {
-        access_token: "OLD_AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-        expires_at: Date.now() + 3600_000, // far from expiry
-      },
+    const params = makeServer({
+      oauth_user_id: "user-a",
+      oauth_tokens: { access_token: "OLD", token_type: "Bearer" },
     });
-
-    const connected = await connectMetaMcpClient(serverParams);
-
-    expect(connected).toBeDefined();
-    expect(clientConnect).toHaveBeenCalledTimes(2);
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledTimes(1);
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledWith(
-      expect.objectContaining({
-        uuid: serverParams.uuid,
-        oauth_user_id: "user-1",
-      }),
-    );
-    expect(
-      tryRefreshUpstreamTokens.mock.calls[0][0].oauth_tokens.expires_at,
-    ).toBe(NEW_EXPIRES_AT);
+    const result = await connectMetaMcpClient(params);
+    expect(result?.tokenGeneration).toBe(5);
     expect(authHeaderOf(MockStreamableHTTPClientTransport.instances[1])).toBe(
-      "Bearer NEW_AT",
+      "Bearer TOKEN_5",
     );
-    expect(serverParams.oauth_tokens?.access_token).toBe("OLD_AT");
-    expect(serverParams.oauth_user_id).toBe("user-1");
+    expect(params.oauth_tokens?.access_token).toBe("OLD");
+  });
+
+  it("does not refresh message-only initialize 401 text", async () => {
+    const error = new Error("HTTP 401 Unauthorized");
+    clientConnect.mockRejectedValue(error);
+    await expect(
+      connectMetaMcpClient(makeServer({ oauth_user_id: "user-a" })),
+    ).rejects.toBe(error);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(clientConnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not open a pooled transport when preparation finishes after the deadline", async () => {
+    const gate = deferred();
+    const started = deferred();
+    prepare.mockImplementation(async ({ params }) => {
+      started.resolve();
+      await gate.promise;
+      return { params };
+    });
+    const params = makeServer({
+      forward_headers: { authorization: "forwarded" },
+    });
+    const pool = makePool();
+    try {
+      const operation = executeMcpOperation(
+        {
+          operation: "tools/list",
+          sessionId: "timeout",
+          serverUuid: params.uuid,
+          params,
+          deadlineAt: Date.now() + 50,
+          retryOnTransportLoss: false,
+          attempt: vi.fn(),
+        },
+        { pool },
+      );
+      await started.promise;
+      await expect(operation).rejects.toMatchObject({ failureCode: "timeout" });
+      gate.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(clientConnect).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      await pool.cleanupAll();
+    }
+  });
+
+  it("bounds standalone preparation by the initialization deadline", async () => {
+    vi.useFakeTimers();
+    const gate = deferred();
+    const started = deferred();
+    prepare.mockImplementation(async ({ params }) => {
+      started.resolve();
+      await gate.promise;
+      return { params };
+    });
+    let failure: unknown;
+    const operation = connectMetaMcpClient(makeServer()).catch((error) => {
+      failure = error;
+    });
+    try {
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(failure).toMatchObject({ failureCode: "timeout" });
+      expect(clientConnect).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      await operation;
+      vi.useRealTimers();
+    }
   });
 });
 
