@@ -78,6 +78,27 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     ]);
   });
 
+  it("honors an explicit Reclaim public method over the confidential compatibility default", async () => {
+    const { provider, findByMcpServerAndUser } = await load(
+      "http://127.0.0.1:3456/callback",
+      "https://mcp.reclaim.ai/",
+    );
+    findByMcpServerAndUser.mockResolvedValue({
+      discovery_state: {
+        authorizationServerUrl: "https://mcp.reclaim.ai",
+        authorizationServerMetadata: {
+          issuer: "https://mcp.reclaim.ai",
+          authorization_endpoint: "https://mcp.reclaim.ai/authorize",
+          token_endpoint: "https://mcp.reclaim.ai/token",
+          response_types_supported: ["code"],
+          token_endpoint_auth_methods_supported: ["none"],
+        },
+      },
+    });
+    await provider.discoveryState();
+    expect(provider.clientMetadata.token_endpoint_auth_method).toBe("none");
+  });
+
   it("disables CIMD when the server has a redirect override", async () => {
     process.env.OAUTH_CLIENT_METADATA_URL =
       "https://oauth.example/oauth/client-metadata";

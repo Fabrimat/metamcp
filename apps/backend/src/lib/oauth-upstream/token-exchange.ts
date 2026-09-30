@@ -19,10 +19,7 @@ import { OAuthProtectedResourceMetadataSchema } from "@modelcontextprotocol/sdk/
 import { z } from "zod";
 
 import logger from "../../utils/logger";
-import {
-  OAuthExecutionError,
-  safeOAuthDiagnostic,
-} from "./oauth-errors";
+import { OAuthExecutionError, safeOAuthDiagnostic } from "./oauth-errors";
 
 export type TokenEndpointAuthMethod =
   | "none"
@@ -91,7 +88,10 @@ async function postFormToToken({
   }
 
   const doFetch = fetchImpl ?? fetch;
-  const timeoutMs = Math.max(1, Math.min(10_000, (deadlineAt ?? Date.now() + 10_000) - Date.now()));
+  const timeoutMs = Math.max(
+    1,
+    Math.min(10_000, (deadlineAt ?? Date.now() + 10_000) - Date.now()),
+  );
   const signal = AbortSignal.timeout(timeoutMs);
   let response: Response;
   try {
@@ -103,9 +103,13 @@ async function postFormToToken({
     });
   } catch (error) {
     // Never attach the fetch error: it may include the request and credentials.
-    const isAbort = signal.aborted ||
-      (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"));
-    throw new OAuthExecutionError(isAbort ? "timeout" : "temporary_upstream_failure");
+    const isAbort =
+      signal.aborted ||
+      (error instanceof Error &&
+        (error.name === "AbortError" || error.name === "TimeoutError"));
+    throw new OAuthExecutionError(
+      isAbort ? "timeout" : "temporary_upstream_failure",
+    );
   }
 
   let payload: unknown;
@@ -117,29 +121,41 @@ async function postFormToToken({
 
   if (!response.ok) {
     const diagnostic = safeOAuthDiagnostic(response, payload);
-    const failureCode = response.status === 408 || response.status === 504
-      ? "timeout"
-      : response.status === 429 || response.status >= 500 ||
-          diagnostic.oauthCode === "temporarily_unavailable" || diagnostic.oauthCode === "server_error"
-        ? "temporary_upstream_failure"
-        : diagnostic.oauthCode === "invalid_grant" || diagnostic.oauthCode === "invalid_token" ||
-            diagnostic.oauthCode === "expired_token" || response.status === 401
-          ? "reauthorization_required"
-          : diagnostic.oauthCode === "invalid_client" || diagnostic.oauthCode === "unauthorized_client"
-            ? "invalid_configuration"
-            : "protocol_error";
+    const failureCode =
+      response.status === 408 || response.status === 504
+        ? "timeout"
+        : response.status === 429 ||
+            response.status >= 500 ||
+            diagnostic.oauthCode === "temporarily_unavailable" ||
+            diagnostic.oauthCode === "server_error"
+          ? "temporary_upstream_failure"
+          : diagnostic.oauthCode === "invalid_grant" ||
+              diagnostic.oauthCode === "invalid_token" ||
+              diagnostic.oauthCode === "expired_token" ||
+              response.status === 401
+            ? "reauthorization_required"
+            : diagnostic.oauthCode === "invalid_client" ||
+                diagnostic.oauthCode === "unauthorized_client"
+              ? "invalid_configuration"
+              : "protocol_error";
     throw new OAuthExecutionError(failureCode, diagnostic);
   }
 
   if (!payload || typeof payload !== "object") {
-    throw new OAuthExecutionError("protocol_error", safeOAuthDiagnostic(response, null));
+    throw new OAuthExecutionError(
+      "protocol_error",
+      safeOAuthDiagnostic(response, null),
+    );
   }
   const tokens = payload as OAuthTokens;
   if (
     typeof tokens.access_token !== "string" ||
     typeof tokens.token_type !== "string"
   ) {
-    throw new OAuthExecutionError("protocol_error", safeOAuthDiagnostic(response, null));
+    throw new OAuthExecutionError(
+      "protocol_error",
+      safeOAuthDiagnostic(response, null),
+    );
   }
 
   return tokens;
@@ -395,11 +411,8 @@ export function resolveTokenEndpoint(args: {
   return new URL("/token", args.serverUrl).toString();
 }
 
-// Pick the token endpoint auth method, honoring (in order):
-//   1. Explicit value on client_information
-//   2. Server's declared supported methods (prefer `none` for PKCE, then
-//      `client_secret_basic`, then `client_secret_post`)
-//   3. `client_secret_basic` if a secret is present, else `none`
+// Pick the token endpoint auth method, honoring explicit client registration
+// first and then discovered methods. A confidential method requires a secret.
 // OAuth error envelope codes that indicate an expired/invalid access
 // token rather than a permanent permission denial. When the upstream
 // returns HTTP 403 with one of these in the body, the access token is
@@ -458,6 +471,14 @@ export function resolveTokenEndpointAuthMethod(args: {
   discovered: OAuthAuthorizationServerMetadata | null;
   hasSecret: boolean;
 }): TokenEndpointAuthMethod {
+  const requireSecret = (
+    method: TokenEndpointAuthMethod,
+  ): TokenEndpointAuthMethod => {
+    if (method !== "none" && !args.hasSecret) {
+      throw new OAuthExecutionError("invalid_configuration");
+    }
+    return method;
+  };
   const declared = (
     args.clientInformation as { token_endpoint_auth_method?: unknown } | null
   )?.token_endpoint_auth_method;
@@ -466,14 +487,18 @@ export function resolveTokenEndpointAuthMethod(args: {
     declared === "client_secret_basic" ||
     declared === "client_secret_post"
   ) {
-    return declared;
+    return requireSecret(declared);
   }
   const supported =
     args.discovered?.token_endpoint_auth_methods_supported ?? [];
   if (args.hasSecret) {
     if (supported.includes("client_secret_basic")) return "client_secret_basic";
     if (supported.includes("client_secret_post")) return "client_secret_post";
+    if (supported.includes("none")) return "none";
     return "client_secret_basic";
+  }
+  if (supported.length > 0 && !supported.includes("none")) {
+    throw new OAuthExecutionError("invalid_configuration");
   }
   return "none";
 }

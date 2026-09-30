@@ -30,6 +30,10 @@ import {
   OAuthClientConfirmationRequiredError,
 } from "../lib/oauth-upstream/client-registration";
 import { OAuthUpstreamClientProvider } from "../lib/oauth-upstream/provider";
+import {
+  applyAuthorizationProfile,
+  resolveOAuthProviderProfile,
+} from "../lib/oauth-upstream/provider-profile";
 import { tryRefreshUpstreamTokens } from "../lib/oauth-upstream/refresh-on-401";
 import { parseUpstreamState } from "../lib/oauth-upstream/state";
 import {
@@ -415,14 +419,15 @@ export const oauthImplementations = {
       // newer authorize call may have replaced it while the request was pending.
       const terminal =
         error instanceof UpstreamTokenError &&
-        (error.diagnostic.httpStatus ?? 0) >= 400 &&
-        (error.diagnostic.httpStatus ?? 0) < 500 &&
-        error.diagnostic.httpStatus !== 408 &&
-        error.diagnostic.httpStatus !== 429 &&
-        error.diagnostic.oauthCode &&
-        !["temporarily_unavailable", "server_error"].includes(
-          error.diagnostic.oauthCode,
-        );
+        (error.failureCode === "invalid_configuration" ||
+          ((error.diagnostic.httpStatus ?? 0) >= 400 &&
+            (error.diagnostic.httpStatus ?? 0) < 500 &&
+            error.diagnostic.httpStatus !== 408 &&
+            error.diagnostic.httpStatus !== 429 &&
+            error.diagnostic.oauthCode &&
+            !["temporarily_unavailable", "server_error"].includes(
+              error.diagnostic.oauthCode,
+            )));
       await oauthSessionsRepository.compareAndSetExpectedState(
         mcpServerUuid,
         userId,
@@ -439,7 +444,9 @@ export const oauthImplementations = {
       // Any other thrown value is a programmer bug, not an upstream issue.
       // Surface it via logger.error and re-throw so tRPC returns a 500 to
       // the caller instead of masking it as `internal_error`.
-      logger.error(`[oauth] exchangeToken unexpected error for server ${mcpServerUuid}`);
+      logger.error(
+        `[oauth] exchangeToken unexpected error for server ${mcpServerUuid}`,
+      );
       throw error;
     }
 
@@ -652,6 +659,13 @@ export const oauthImplementations = {
             "The upstream's authorization endpoint uses a URL scheme MetaMCP does not allow.",
         };
       }
+
+      applyAuthorizationProfile(
+        provider.authorizationUrl,
+        resolveOAuthProviderProfile({
+          authorizationUrl: provider.authorizationUrl,
+        }),
+      );
 
       logger.info(
         `[oauth] startAuthorization succeeded — server=${input.mcp_server_uuid}`,

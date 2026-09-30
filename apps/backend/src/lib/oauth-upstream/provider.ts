@@ -40,6 +40,7 @@ import {
   isQuarantinedOAuthClient,
   OAuthClientConfirmationRequiredError,
 } from "./client-registration";
+import { resolveOAuthProviderProfile } from "./provider-profile";
 import { createUpstreamState } from "./state";
 
 export interface OAuthUpstreamClientProviderOptions {
@@ -65,6 +66,7 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
   private readonly redirectUriOverride: string | null;
   readonly clientMetadataUrl: string | undefined;
   private pendingState: string | undefined;
+  private currentDiscovery: OAuthDiscoveryState | undefined;
 
   // Populated by redirectToAuthorization() instead of navigating — see
   // that method. The tRPC handler (oauth.impl.ts) reads this after
@@ -99,9 +101,25 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
     // Mirrors the browser-side DbOAuthClientProvider
     // (apps/frontend/lib/oauth-provider.ts) so a client registered via
     // either path looks identical to the upstream.
+    const discovered = this.currentDiscovery?.authorizationServerMetadata;
+    const profile = resolveOAuthProviderProfile({
+      serverUrl: this.serverUrl,
+      discovered,
+    });
+    const methods = discovered?.token_endpoint_auth_methods_supported ?? [];
+    const authMethod =
+      profile.kind === "reclaim"
+        ? methods.includes("client_secret_basic")
+          ? "client_secret_basic"
+          : methods.includes("client_secret_post")
+            ? "client_secret_post"
+            : methods.includes("none")
+              ? "none"
+              : "client_secret_basic"
+        : "none";
     return {
       redirect_uris: [this.redirectUrl],
-      token_endpoint_auth_method: "none",
+      token_endpoint_auth_method: authMethod,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       client_name: "MetaMCP",
@@ -136,12 +154,32 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
   async clientInformation(): Promise<OAuthClientInformationMixed | undefined> {
     const session = await this.loadSession();
     const ci = clientInfoAsRecord(session?.client_information);
-    if (!ci || isQuarantinedOAuthClient(ci) || typeof ci.client_id !== "string")
+    if (isQuarantinedOAuthClient(ci)) return undefined;
+    if (!ci || typeof ci.client_id !== "string") {
+      const profile = resolveOAuthProviderProfile({
+        serverUrl: this.serverUrl,
+        discovered: this.currentDiscovery?.authorizationServerMetadata,
+      });
+      if (profile.requireCimdWithoutDcr && this.clientMetadataUrl) {
+        const client = { client_id: this.clientMetadataUrl };
+        await this.saveClientInformation(client);
+        return client;
+      }
       return undefined;
+    }
     if (
       ci._metamcp_registration === "url_based" &&
       (!this.clientMetadataUrl || ci.client_id !== this.clientMetadataUrl)
     ) {
+      const profile = resolveOAuthProviderProfile({
+        serverUrl: this.serverUrl,
+        discovered: this.currentDiscovery?.authorizationServerMetadata,
+      });
+      if (profile.requireCimdWithoutDcr && this.clientMetadataUrl) {
+        const client = { client_id: this.clientMetadataUrl };
+        await this.saveClientInformation(client);
+        return client;
+      }
       return undefined;
     }
     return ci as unknown as OAuthClientInformationMixed;
@@ -294,6 +332,7 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
     const tokenEndpoint =
       typeof ci?.token_endpoint === "string" ? ci.token_endpoint : undefined;
     if (!authorizationEndpoint || !tokenEndpoint) {
+      this.currentDiscovery = discovery;
       return discovery;
     }
 
@@ -306,7 +345,7 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
       return undefined;
     }
 
-    return {
+    this.currentDiscovery = {
       ...discovery,
       authorizationServerUrl,
       authorizationServerMetadata: {
@@ -316,9 +355,11 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
         response_types_supported: ["code"],
       },
     };
+    return this.currentDiscovery;
   }
 
   async saveDiscoveryState(state: OAuthDiscoveryState): Promise<void> {
+    this.currentDiscovery = state;
     await oauthSessionsRepository.upsert({
       mcp_server_uuid: this.mcpServerUuid,
       user_id: this.userId,

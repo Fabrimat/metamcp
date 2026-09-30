@@ -145,7 +145,9 @@ describe("exchangeAuthorizationCode", () => {
 
     expect(err).toBeInstanceOf(UpstreamTokenError);
     expect((err as UpstreamTokenError).diagnostic.httpStatus).toBe(400);
-    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe("invalid_grant");
+    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe(
+      "invalid_grant",
+    );
     expect(JSON.stringify(err)).not.toContain("authentication failure");
   });
 
@@ -157,7 +159,9 @@ describe("exchangeAuthorizationCode", () => {
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(UpstreamTokenError);
     expect((err as UpstreamTokenError).diagnostic.httpStatus).toBe(401);
-    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe("unknown_oauth_error");
+    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe(
+      "unknown_oauth_error",
+    );
   });
 
   it("rejects 2xx responses missing access_token", async () => {
@@ -166,7 +170,9 @@ describe("exchangeAuthorizationCode", () => {
     );
     await expect(
       exchangeAuthorizationCode({ ...baseInput, fetchImpl }),
-    ).rejects.toThrow("The upstream service returned an invalid protocol response.");
+    ).rejects.toThrow(
+      "The upstream service returned an invalid protocol response.",
+    );
   });
 
   it("rejects 2xx responses missing token_type", async () => {
@@ -175,7 +181,9 @@ describe("exchangeAuthorizationCode", () => {
     );
     await expect(
       exchangeAuthorizationCode({ ...baseInput, fetchImpl }),
-    ).rejects.toThrow("The upstream service returned an invalid protocol response.");
+    ).rejects.toThrow(
+      "The upstream service returned an invalid protocol response.",
+    );
   });
 
   it("rejects when client_secret_basic is selected without a secret", async () => {
@@ -199,12 +207,16 @@ describe("exchangeAuthorizationCode", () => {
     );
     try {
       await exchangeAuthorizationCode({
-        ...baseInput, deadlineAt: Date.now() + 60_000, fetchImpl,
+        ...baseInput,
+        deadlineAt: Date.now() + 60_000,
+        fetchImpl,
       });
       expect(timeout).toHaveBeenLastCalledWith(10_000);
       expect(fetchImpl.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
       await exchangeAuthorizationCode({
-        ...baseInput, deadlineAt: Date.now() - 1, fetchImpl,
+        ...baseInput,
+        deadlineAt: Date.now() - 1,
+        fetchImpl,
       });
       expect(timeout).toHaveBeenLastCalledWith(1);
     } finally {
@@ -213,11 +225,15 @@ describe("exchangeAuthorizationCode", () => {
   });
 
   it("maps an aborted POST to a fixed timeout without retaining fetch error", async () => {
-    const fetchImpl = vi.fn<FetchImpl>().mockRejectedValue(
-      new DOMException("secret-failure-sentinel", "TimeoutError"),
-    );
-    const error = await exchangeAuthorizationCode({ ...baseInput, fetchImpl })
-      .catch((caught: unknown) => caught);
+    const fetchImpl = vi
+      .fn<FetchImpl>()
+      .mockRejectedValue(
+        new DOMException("secret-failure-sentinel", "TimeoutError"),
+      );
+    const error = await exchangeAuthorizationCode({
+      ...baseInput,
+      fetchImpl,
+    }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(UpstreamTokenError);
     expect((error as UpstreamTokenError).failureCode).toBe("timeout");
     expect(JSON.stringify(error)).not.toContain("secret-failure-sentinel");
@@ -309,7 +325,9 @@ describe("refreshAccessToken", () => {
     }).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(UpstreamTokenError);
-    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe("invalid_grant");
+    expect((err as UpstreamTokenError).diagnostic.oauthCode).toBe(
+      "invalid_grant",
+    );
   });
 });
 
@@ -399,7 +417,9 @@ describe("discoverAuthorizationServerMetadata", () => {
         "https://api.example.com/mcp",
         fetchImpl,
       ),
-    ).rejects.toThrow("The upstream service returned an invalid protocol response.");
+    ).rejects.toThrow(
+      "The upstream service returned an invalid protocol response.",
+    );
   });
 
   it("THROWS on 2xx with a JSON primitive (not an object)", async () => {
@@ -409,7 +429,9 @@ describe("discoverAuthorizationServerMetadata", () => {
         "https://api.example.com/mcp",
         fetchImpl,
       ),
-    ).rejects.toThrow("The upstream service returned an invalid protocol response.");
+    ).rejects.toThrow(
+      "The upstream service returned an invalid protocol response.",
+    );
   });
 });
 
@@ -481,6 +503,35 @@ describe("resolveTokenEndpointAuthMethod", () => {
         hasSecret: false,
       }),
     ).toBe("none");
+  });
+
+  it("rejects advertised confidential authentication without a saved secret", () => {
+    expect(() =>
+      resolveTokenEndpointAuthMethod({
+        clientInformation: { client_id: "registered" },
+        discovered: {
+          token_endpoint_auth_methods_supported: ["client_secret_basic"],
+        },
+        hasSecret: false,
+      }),
+    ).toThrowError(
+      expect.objectContaining({ failureCode: "invalid_configuration" }),
+    );
+  });
+
+  it("prefers advertised Basic over post when a secret is present", () => {
+    expect(
+      resolveTokenEndpointAuthMethod({
+        clientInformation: { client_id: "registered" },
+        discovered: {
+          token_endpoint_auth_methods_supported: [
+            "client_secret_post",
+            "client_secret_basic",
+          ],
+        },
+        hasSecret: true,
+      }),
+    ).toBe("client_secret_basic");
   });
 });
 

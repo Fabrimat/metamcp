@@ -106,6 +106,26 @@ describe("persisted OAuth protocol context", () => {
   beforeEach(() => vi.resetAllMocks());
   afterEach(() => vi.restoreAllMocks());
 
+  it("consumes a callback when advertised confidential auth lacks its persisted secret", async () => {
+    const { oauthImplementations, session, fetchSpy } = await setup();
+    (
+      session.discovery_state.authorizationServerMetadata as Record<
+        string,
+        unknown
+      >
+    ).token_endpoint_auth_methods_supported = ["client_secret_basic"];
+    const result = await oauthImplementations.exchangeToken(
+      { code: "C", state },
+      "user-a",
+    );
+    expect(result).toMatchObject({
+      success: false,
+      error: "invalid_configuration",
+    });
+    expect(session.expected_state).toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it("posts exchange and refresh only to the persisted authorization server with the same resource", async () => {
     const { oauthImplementations, fetchSpy } = await setup();
     expect(
@@ -436,15 +456,20 @@ describe("persisted OAuth protocol context", () => {
     const accessToken = "access-token-sentinel";
     const refreshToken = "refresh-token-sentinel";
     const clientSecret = "client-secret-sentinel";
-    const authorizationHeader =
-      `Basic ${Buffer.from(`client:${clientSecret}`).toString("base64")}`;
+    const authorizationHeader = `Basic ${Buffer.from(`client:${clientSecret}`).toString("base64")}`;
     const rawHtml = "raw-html-sentinel";
     const providerDescription = "provider-description-sentinel";
     const rawError = "raw-error-object-sentinel";
     const toolArguments = "tool-arguments-sentinel";
     const sentinels = [
-      accessToken, refreshToken, clientSecret, authorizationHeader,
-      rawHtml, providerDescription, rawError, toolArguments,
+      accessToken,
+      refreshToken,
+      clientSecret,
+      authorizationHeader,
+      rawHtml,
+      providerDescription,
+      rawError,
+      toolArguments,
     ];
     session.client_information.client_secret = clientSecret;
     fetchSpy.mockImplementationOnce(async (_url, init) => {
@@ -459,7 +484,8 @@ describe("persisted OAuth protocol context", () => {
       });
     });
     const success = await oauthImplementations.exchangeToken(
-      { code: toolArguments, state }, "user-a",
+      { code: toolArguments, state },
+      "user-a",
     );
     expect(success).toMatchObject({ success: true });
     expect(oauthSessionsRepository.upsert).toHaveBeenCalledWith(
@@ -471,14 +497,17 @@ describe("persisted OAuth protocol context", () => {
       }),
     );
     session.expected_state = state;
-    fetchSpy.mockResolvedValueOnce(jsonResponse(503, {
-      error: "temporarily_unavailable",
-      error_description: providerDescription,
-      html: `<html>${rawHtml}</html>`,
-      tool_arguments: toolArguments,
-    }));
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse(503, {
+        error: "temporarily_unavailable",
+        error_description: providerDescription,
+        html: `<html>${rawHtml}</html>`,
+        tool_arguments: toolArguments,
+      }),
+    );
     const providerFailure = await oauthImplementations.exchangeToken(
-      { code: toolArguments, state }, "user-a",
+      { code: toolArguments, state },
+      "user-a",
     );
     expect(providerFailure).toMatchObject({
       success: false,
@@ -489,7 +518,8 @@ describe("persisted OAuth protocol context", () => {
       new Response(`<html>${rawHtml}</html>`, { status: 502 }),
     );
     const htmlFailure = await oauthImplementations.exchangeToken(
-      { code: toolArguments, state }, "user-a",
+      { code: toolArguments, state },
+      "user-a",
     );
     expect(htmlFailure).toMatchObject({
       success: false,
@@ -499,7 +529,8 @@ describe("persisted OAuth protocol context", () => {
     Object.assign(thrown, { headers: { Authorization: authorizationHeader } });
     fetchSpy.mockRejectedValueOnce(thrown);
     const networkFailure = await oauthImplementations.exchangeToken(
-      { code: toolArguments, state }, "user-a",
+      { code: toolArguments, state },
+      "user-a",
     );
     expect(networkFailure).toMatchObject({
       success: false,
@@ -512,7 +543,13 @@ describe("persisted OAuth protocol context", () => {
     ]);
     expect(vi.mocked(logger.info)).toHaveBeenCalled();
     expect(vi.mocked(logger.warn)).toHaveBeenCalled();
-    for (const output of [success, providerFailure, htmlFailure, networkFailure, logged]) {
+    for (const output of [
+      success,
+      providerFailure,
+      htmlFailure,
+      networkFailure,
+      logged,
+    ]) {
       const serialized = JSON.stringify(output);
       for (const sentinel of sentinels) {
         expect(serialized).not.toContain(sentinel);
@@ -524,9 +561,14 @@ describe("persisted OAuth protocol context", () => {
     "returns a retryable local code for HTTP %s even when the body says invalid_grant",
     async (status) => {
       const { oauthImplementations, session, fetchSpy } = await setup();
-      fetchSpy.mockResolvedValueOnce(jsonResponse(status, { error: "invalid_grant" }));
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse(status, { error: "invalid_grant" }),
+      );
       expect(
-        await oauthImplementations.exchangeToken({ code: "C", state }, "user-a"),
+        await oauthImplementations.exchangeToken(
+          { code: "C", state },
+          "user-a",
+        ),
       ).toEqual({
         success: false,
         error: "temporary_upstream_failure",
@@ -2013,6 +2055,160 @@ describe("oauthImplementations.startAuthorization", () => {
   const USER_ID = "user-1";
   const SERVER_UUID = "00000000-0000-0000-0000-0000000000e1";
   const SERVER_URL = "https://mcp.example.com/mcp";
+
+  it("adds Railway offline consent exactly once after SDK authorization", async () => {
+    const { oauthImplementations, findServerByUuid, findByMcpServerAndUser } =
+      await loadModule();
+    findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://transport.example/mcp"),
+    );
+    findByMcpServerAndUser.mockResolvedValue({
+      client_information: {
+        client_id: "railway-client",
+        scope: "openid workspace:viewer",
+      },
+      discovery_state: {
+        authorizationServerUrl: "https://backboard.railway.com",
+        authorizationServerMetadata: {
+          issuer: "https://backboard.railway.com",
+          authorization_endpoint: "https://backboard.railway.com/oauth/auth",
+          token_endpoint: "https://backboard.railway.com/oauth/token",
+          response_types_supported: ["code"],
+        },
+      },
+    });
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(result.success).toBe(true);
+    if (!result.success) throw new Error("unreachable");
+    const url = new URL(result.data.authorization_url);
+    expect(url.searchParams.get("scope")?.split(" ")).toEqual([
+      "openid",
+      "workspace:viewer",
+      "offline_access",
+    ]);
+    expect(url.searchParams.get("prompt")).toBe("consent");
+  });
+
+  it("uses ElevenLabs HTTPS CIMD without DCR when discovery omits registration", async () => {
+    const metadataUrl =
+      "https://mimir.ermine-city.ts.net/oauth/client-metadata";
+    process.env.OAUTH_CLIENT_METADATA_URL = metadataUrl;
+    const {
+      oauthImplementations,
+      findServerByUuid,
+      findByMcpServerAndUser,
+      saveDynamicClientInformation,
+    } = await loadModule();
+    findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://api.elevenlabs.io/v1/mcp"),
+    );
+    findByMcpServerAndUser.mockResolvedValue(undefined);
+    const registrationFetch = vi.fn(
+      async () => new Response("unexpected registration", { status: 500 }),
+    );
+    vi.mocked(fetch).mockImplementation(async (url) => {
+      const value = String(url);
+      if (value.includes("/.well-known/oauth-protected-resource"))
+        return jsonResponse(200, {
+          resource: "https://api.elevenlabs.io/v1/mcp",
+          authorization_servers: ["https://api.elevenlabs.io"],
+          scopes_supported: ["mcp:read"],
+        });
+      if (value.includes("/.well-known/oauth-authorization-server"))
+        return jsonResponse(200, {
+          issuer: "https://api.elevenlabs.io",
+          authorization_endpoint: "https://api.elevenlabs.io/oauth/authorize",
+          token_endpoint: "https://api.elevenlabs.io/oauth/token",
+          response_types_supported: ["code"],
+        });
+      return registrationFetch();
+    });
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(result.success).toBe(true);
+    if (!result.success) throw new Error("unreachable");
+    const url = new URL(result.data.authorization_url);
+    expect(url.searchParams.get("client_id")).toBe(metadataUrl);
+    expect(url.searchParams.get("resource")).toBe(
+      "https://api.elevenlabs.io/v1/mcp",
+    );
+    expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(registrationFetch).not.toHaveBeenCalled();
+    expect(saveDynamicClientInformation.mock.calls[0]?.[2]).toMatchObject({
+      client_id: metadataUrl,
+      _metamcp_registration: "url_based",
+    });
+  });
+
+  it("registers Reclaim confidentially and preserves its secret and /mcp resource", async () => {
+    const {
+      oauthImplementations,
+      findServerByUuid,
+      findByMcpServerAndUser,
+      saveDynamicClientInformation,
+    } = await loadModule();
+    findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://mcp.reclaim.ai/"),
+    );
+    findByMcpServerAndUser.mockResolvedValue(undefined);
+    let requestedAuthMethod: unknown;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const value = String(url);
+      if (value.includes("/.well-known/oauth-protected-resource"))
+        return jsonResponse(200, {
+          resource: "https://mcp.reclaim.ai/mcp",
+          authorization_servers: ["https://mcp.reclaim.ai"],
+        });
+      if (value.includes("/.well-known/oauth-authorization-server"))
+        return jsonResponse(200, {
+          issuer: "https://mcp.reclaim.ai",
+          authorization_endpoint: "https://mcp.reclaim.ai/authorize",
+          token_endpoint: "https://mcp.reclaim.ai/token",
+          registration_endpoint: "https://mcp.reclaim.ai/register",
+          response_types_supported: ["code"],
+          token_endpoint_auth_methods_supported: [
+            "client_secret_post",
+            "client_secret_basic",
+          ],
+        });
+      if (value === "https://mcp.reclaim.ai/register") {
+        requestedAuthMethod = JSON.parse(
+          String(init?.body),
+        ).token_endpoint_auth_method;
+        return jsonResponse(201, {
+          client_id: "reclaim-client",
+          client_secret: "reclaim-secret",
+          client_secret_expires_at: 0,
+          token_endpoint_auth_method: "client_secret_basic",
+          redirect_uris: ["https://metamcp.example.com/fe-oauth/callback"],
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+        });
+      }
+      throw new Error(`unexpected fetch in test: ${value}`);
+    });
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(result.success).toBe(true);
+    if (!result.success) throw new Error("unreachable");
+    expect(requestedAuthMethod).toBe("client_secret_basic");
+    expect(
+      new URL(result.data.authorization_url).searchParams.get("resource"),
+    ).toBe("https://mcp.reclaim.ai/mcp");
+    expect(saveDynamicClientInformation.mock.calls[0]?.[2]).toMatchObject({
+      client_id: "reclaim-client",
+      client_secret: "reclaim-secret",
+      client_secret_expires_at: 0,
+      token_endpoint_auth_method: "client_secret_basic",
+    });
+  });
 
   it("sanitizes malformed DCR response bodies in API and logs", async () => {
     const { oauthImplementations, findServerByUuid, findByMcpServerAndUser } =
