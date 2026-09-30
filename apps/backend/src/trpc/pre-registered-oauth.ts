@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 import { OAuthClientInformation } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { OAuthClientInfoRequest } from "@repo/zod-types";
 
@@ -117,9 +119,10 @@ export async function persistPreRegisteredOAuthClient(
   )
     return;
 
-  await repo.upsert({
+  if (isDeepStrictEqual(previousClient, clientInfo)) return;
+  await repo.saveClientRegistration({
     mcp_server_uuid: mcpServerUuid,
     user_id: userId,
-    client_information: clientInfo as unknown as OAuthClientInformation,
+    clientInformation: clientInfo as unknown as OAuthClientInformation,
   });
 }

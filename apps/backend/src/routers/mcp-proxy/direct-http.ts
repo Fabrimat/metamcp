@@ -12,6 +12,7 @@ import { mcpServersRepository } from "../../db/repositories";
 import { transformDockerUrl } from "../../lib/metamcp/client";
 import { CredentialManager } from "../../lib/oauth-upstream/credential-manager";
 import { credentialTransportRegistry } from "../../lib/oauth-upstream/credential-transport-registry";
+import { parseOAuthRefreshSafetyWindowMs } from "../../lib/oauth-upstream/executor-flags";
 import { OAuthExecutionError } from "../../lib/oauth-upstream/oauth-errors";
 import { OAuthUpstreamClientProvider } from "../../lib/oauth-upstream/provider";
 import { OAuthRefreshCoordinator } from "../../lib/oauth-upstream/refresh-coordinator";
@@ -88,8 +89,6 @@ export async function createDirectHttpTransport(
     !/^https?:\/\//i.test(server.url)
   )
     throw new Error("Invalid MCP server transport");
-  if (server.error_status === "ERROR")
-    throw new Error("MCP server is in error state");
   const url = new URL(transformDockerUrl(server.url));
   const serverUrl = server.url;
   const params: ServerParameters = {
@@ -125,7 +124,7 @@ export async function createDirectHttpTransport(
       params,
       mcpServerUuid: uuid,
       userId,
-      refreshWindowMs: 60_000,
+      refreshWindowMs: parseOAuthRefreshSafetyWindowMs(),
       // Inspector sessions may live for hours; each preparation/refresh gets
       // a fresh bounded budget instead of inheriting the connection's age.
       get deadlineAt() {

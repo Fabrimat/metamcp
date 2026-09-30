@@ -11,6 +11,7 @@ const { sessions, connect } = vi.hoisted(() => ({
     findCredential: vi.fn(),
     compareAndSetRefreshedTokens: vi.fn(),
     compareAndSetTerminalAuthorization: vi.fn(),
+    commitAuthorizationGrant: vi.fn(),
     upsert: vi.fn(),
     compareAndSetExpectedState: vi.fn(),
   },
@@ -685,6 +686,14 @@ describe("direct Inspector proxy persisted OAuth", () => {
           return session as never;
         },
       );
+      sessions.commitAuthorizationGrant.mockImplementation(async (input) => {
+        if (input.observedGeneration !== session.token_generation)
+          return undefined;
+        session.tokens = input.tokens;
+        session.authorization_epoch = input.authorizationEpoch;
+        session.token_generation = Number(session.token_generation) + 1;
+        return { ...session };
+      });
       vi.mocked(
         oauthSessionsRepository.compareAndSetExpectedState,
       ).mockImplementation(async (_server, user, expected, next) => {

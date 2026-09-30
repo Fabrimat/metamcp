@@ -183,8 +183,8 @@ describe("persistPreRegisteredOAuthClient", () => {
     };
     const repo = {
       findByMcpServerAndUser: async () => stored,
-      upsert: async (input: Record<string, unknown>) => {
-        stored = { ...stored, ...input };
+      saveClientRegistration: async (input: Record<string, unknown>) => {
+        stored = { ...stored, client_information: input.clientInformation };
       },
       deleteByMcpServerAndUser: async () => {
         stored = undefined;
@@ -232,12 +232,12 @@ describe("persistPreRegisteredOAuthClient", () => {
     findByMcpServerAndUser: vi.fn(),
     create: vi.fn(),
     update: vi.fn(),
-    upsert: vi.fn(),
+    saveClientRegistration: vi.fn(),
     deleteByMcpServerAndUser: vi.fn(),
     invalidateRedirectDependentSessions: vi.fn(),
   } as unknown as OAuthSessionsRepository & {
     findByMcpServerAndUser: ReturnType<typeof vi.fn>;
-    upsert: ReturnType<typeof vi.fn>;
+    saveClientRegistration: ReturnType<typeof vi.fn>;
     deleteByMcpServerAndUser: ReturnType<typeof vi.fn>;
   };
 
@@ -261,11 +261,11 @@ describe("persistPreRegisteredOAuthClient", () => {
       mockRepo,
     );
 
-    expect(mockRepo.upsert).toHaveBeenCalledTimes(1);
-    expect(mockRepo.upsert).toHaveBeenCalledWith({
+    expect(mockRepo.saveClientRegistration).toHaveBeenCalledTimes(1);
+    expect(mockRepo.saveClientRegistration).toHaveBeenCalledWith({
       mcp_server_uuid: SERVER_UUID,
       user_id: USER_ID,
-      client_information: expect.objectContaining({
+      clientInformation: expect.objectContaining({
         client_id: "3MVG9",
         client_secret: "shh",
         redirect_uris: ["https://metamcp.example.com/fe-oauth/callback"],
@@ -295,7 +295,7 @@ describe("persistPreRegisteredOAuthClient", () => {
       SERVER_UUID,
       USER_ID,
     );
-    expect(mockRepo.upsert).not.toHaveBeenCalled();
+    expect(mockRepo.saveClientRegistration).not.toHaveBeenCalled();
     expect(mockRepo.deleteByMcpServerAndUser).not.toHaveBeenCalled();
   });
 
@@ -318,7 +318,7 @@ describe("persistPreRegisteredOAuthClient", () => {
       SERVER_UUID,
       USER_ID,
     );
-    expect(mockRepo.upsert).not.toHaveBeenCalled();
+    expect(mockRepo.saveClientRegistration).not.toHaveBeenCalled();
   });
 
   // Per-server redirect_uri override precedence (Brief A). Unlike the
@@ -335,9 +335,9 @@ describe("persistPreRegisteredOAuthClient", () => {
       mockRepo,
     );
 
-    expect(mockRepo.upsert).toHaveBeenCalledWith(
+    expect(mockRepo.saveClientRegistration).toHaveBeenCalledWith(
       expect.objectContaining({
-        client_information: expect.objectContaining({
+        clientInformation: expect.objectContaining({
           redirect_uris: ["http://127.0.0.1:33418/callback"],
         }),
       }),
@@ -352,9 +352,9 @@ describe("persistPreRegisteredOAuthClient", () => {
       mockRepo,
     );
 
-    expect(mockRepo.upsert).toHaveBeenCalledWith(
+    expect(mockRepo.saveClientRegistration).toHaveBeenCalledWith(
       expect.objectContaining({
-        client_information: expect.objectContaining({
+        clientInformation: expect.objectContaining({
           redirect_uris: ["https://metamcp.example.com/fe-oauth/callback"],
         }),
       }),
@@ -459,7 +459,7 @@ describe("persistPreRegisteredOAuthClient", () => {
     );
 
     expect(mockRepo.deleteByMcpServerAndUser).not.toHaveBeenCalled();
-    expect(mockRepo.upsert).toHaveBeenCalledTimes(1);
+    expect(mockRepo.saveClientRegistration).toHaveBeenCalledTimes(1);
   });
 
   // Ordering regression pin. apps/frontend's edit form prefills
@@ -487,8 +487,8 @@ describe("persistPreRegisteredOAuthClient", () => {
       findByMcpServerAndUser: vi.fn(async () => stored),
       create: vi.fn(),
       update: vi.fn(),
-      upsert: vi.fn(async (input: Record<string, unknown>) => {
-        stored = { ...stored, ...input };
+      saveClientRegistration: vi.fn(async (input: Record<string, unknown>) => {
+        stored = { ...stored, client_information: input.clientInformation };
         return stored;
       }),
       deleteByMcpServerAndUser: vi.fn(async () => {
@@ -529,8 +529,8 @@ describe("persistPreRegisteredOAuthClient", () => {
 
     const statefulRepo = {
       findByMcpServerAndUser: vi.fn(async () => stored),
-      upsert: vi.fn(async (input: Record<string, unknown>) => {
-        stored = { ...stored, ...input };
+      saveClientRegistration: vi.fn(async (input: Record<string, unknown>) => {
+        stored = { ...stored, client_information: input.clientInformation };
         return stored;
       }),
       deleteByMcpServerAndUser: vi.fn(async () => {

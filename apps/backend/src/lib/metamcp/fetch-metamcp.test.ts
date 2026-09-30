@@ -60,6 +60,15 @@ vi.mock("../../db/index", () => ({
 import { getMcpServers } from "./fetch-metamcp";
 
 describe("getMcpServers — expires_at must survive into ServerParameters.oauth_tokens", () => {
+  it("keeps an ERROR-health server in aggregate discovery", async () => {
+    queryRows.mockResolvedValue([{ ...SERVER_ROW, error_status: "ERROR" }]);
+    findByMcpServerAndUser.mockResolvedValue(undefined);
+
+    const servers = await getMcpServers("namespace-uuid");
+
+    expect(Object.keys(servers)).toContain(SERVER_ROW.uuid);
+  });
+
   it("carries canonical credential identity, generation and authorization state", async () => {
     queryRows.mockResolvedValue([SERVER_ROW]);
     findByMcpServerAndUser.mockResolvedValue({

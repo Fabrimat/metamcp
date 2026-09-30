@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 
 import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -455,11 +455,13 @@ export const oauthImplementations = {
     // to act on. See withExpiresAt's doc comment for why.
     tokens = withExpiresAt(tokens);
 
-    await oauthSessionsRepository.upsert({
-      mcp_server_uuid: mcpServerUuid,
-      user_id: userId,
+    const committed = await oauthSessionsRepository.commitAuthorizationGrant({
+      credentialUuid: session.uuid,
+      observedGeneration: session.token_generation,
       tokens,
+      authorizationEpoch: randomUUID(),
     });
+    if (!committed) throw new Error("OAuth authorization grant was superseded");
 
     // Database errors fail closed. A false CAS means a newer authorize attempt
     // has superseded this claim; preserve that newer state.

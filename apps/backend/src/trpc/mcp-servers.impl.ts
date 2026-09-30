@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 import {
   BulkImportMcpServersRequestSchema,
   BulkImportMcpServersResponseSchema,
@@ -421,6 +423,22 @@ export const mcpServersImplementations = {
           success: false as const,
           message: "MCP server not found",
         };
+      }
+
+      const authSurfaceChanged =
+        server.url !== updatedServer.url ||
+        server.type !== updatedServer.type ||
+        server.bearerToken !== updatedServer.bearerToken ||
+        !isDeepStrictEqual(server.headers, updatedServer.headers) ||
+        !isDeepStrictEqual(
+          server.forward_headers,
+          updatedServer.forward_headers,
+        ) ||
+        server.redirect_uri !== updatedServer.redirect_uri;
+      if (authSurfaceChanged) {
+        await oauthSessionsRepository.bumpAuthSurfaceForServer(
+          updatedServer.uuid,
+        );
       }
 
       if (oauthClientInfo) {

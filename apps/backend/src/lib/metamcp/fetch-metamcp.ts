@@ -1,8 +1,4 @@
-import {
-  McpServerErrorStatusEnum,
-  McpServerStatusEnum,
-  ServerParameters,
-} from "@repo/zod-types";
+import { McpServerStatusEnum, ServerParameters } from "@repo/zod-types";
 import { and, eq } from "drizzle-orm";
 
 import logger from "@/utils/logger";
@@ -38,11 +34,6 @@ export async function getMcpServers(
         ),
       );
     }
-
-    // Always exclude servers with ERROR status (these are crashed servers)
-    whereConditions.push(
-      eq(mcpServersTable.error_status, McpServerErrorStatusEnum.enum.NONE),
-    );
 
     // Fetch MCP servers for the specific namespace using a join query
     const servers = await db

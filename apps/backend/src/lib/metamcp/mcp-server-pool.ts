@@ -1568,12 +1568,7 @@ export class McpServerPool {
         !this.idleSessions[cacheKey] &&
         !this.creatingIdleSessions.has(cacheKey)
       ) {
-        const isError =
-          await serverErrorTracker.isServerInErrorState(serverUuid);
-        if (!isError) {
-          // Not in error and no idle session - try to create one
-          this.createIdleSessionAsync(serverUuid, params);
-        }
+        this.createIdleSessionAsync(serverUuid, params);
       }
     }
   }

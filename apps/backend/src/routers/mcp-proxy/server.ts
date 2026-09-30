@@ -6,7 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { McpServerErrorStatusEnum, McpServerTypeEnum } from "@repo/zod-types";
+import { McpServerTypeEnum } from "@repo/zod-types";
 import express from "express";
 import { parse as shellParseArgs } from "shell-quote";
 import { findActualExecutable } from "spawn-rx";
@@ -115,30 +115,6 @@ const extractServerUuidFromStdioCommand = async (
   }
 };
 
-// Function to check if server is in error state
-const checkServerErrorStatus = async (serverUuid: string): Promise<boolean> => {
-  try {
-    const server = await mcpServersRepository.findByUuid(serverUuid);
-    if (!server) {
-      logger.info(`Server ${serverUuid} not found`);
-      return false;
-    }
-
-    const isInError =
-      server.error_status === McpServerErrorStatusEnum.enum.ERROR;
-    if (isInError) {
-      logger.info(`Server ${server.name} (${serverUuid}) is in ERROR state`);
-    }
-    return isInError;
-  } catch (error) {
-    logger.error(
-      `Error checking server error status for ${serverUuid}:`,
-      error,
-    );
-    return false;
-  }
-};
-
 const serverRouter = express.Router();
 
 // Apply better auth middleware to all MCP proxy routes
@@ -211,17 +187,6 @@ export const createTransport = async (
       if (cooldownEnd) {
         throw new Error(
           `Command "${cmd} ${args.join(" ")}" is in cooldown. Please wait ${Math.ceil((cooldownEnd - Date.now()) / 1000)} seconds before retrying.`,
-        );
-      }
-    }
-
-    // Check if the server is in error state
-    const serverUuid = await extractServerUuidFromStdioCommand(cmd, args);
-    if (serverUuid) {
-      const isInError = await checkServerErrorStatus(serverUuid);
-      if (isInError) {
-        throw new Error(
-          `Server is in error state and cannot be connected to. Please check the server configuration and try again later.`,
         );
       }
     }

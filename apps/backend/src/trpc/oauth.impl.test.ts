@@ -12,6 +12,7 @@ vi.mock("../db/repositories", () => ({
   oauthSessionsRepository: {
     findByMcpServerAndUser: vi.fn(),
     upsert: vi.fn(),
+    commitAuthorizationGrant: vi.fn(),
     saveDynamicClientInformation: vi.fn(),
     compareAndSetExpectedState: vi.fn(),
   },
@@ -36,6 +37,9 @@ beforeEach(async () => {
   vi.mocked(
     oauthSessionsRepository.compareAndSetExpectedState,
   ).mockResolvedValue(true);
+  vi.mocked(oauthSessionsRepository.commitAuthorizationGrant).mockResolvedValue(
+    { uuid: "committed" } as never,
+  );
 });
 
 describe("persisted OAuth protocol context", () => {
@@ -92,15 +96,27 @@ describe("persisted OAuth protocol context", () => {
       session.expected_state = next;
       return true;
     });
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(
-        async () =>
-          new Response(
-            JSON.stringify({ access_token: "NEW", token_type: "Bearer" }),
-            { status: 200 },
-          ),
-      );
+    vi.mocked(
+      oauthSessionsRepository.commitAuthorizationGrant,
+    ).mockImplementation(async (input) => {
+      session.tokens = input.tokens as typeof session.tokens;
+      return {
+        ...session,
+        uuid: session.uuid ?? "session",
+        token_generation: 1,
+      } as never;
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            access_token: "NEW",
+            refresh_token: "NEXT_RT",
+            token_type: "Bearer",
+          }),
+          { status: 200 },
+        ),
+    );
     return { oauthImplementations, oauthSessionsRepository, session, fetchSpy };
   };
   beforeEach(() => vi.resetAllMocks());
@@ -488,7 +504,9 @@ describe("persisted OAuth protocol context", () => {
       "user-a",
     );
     expect(success).toMatchObject({ success: true });
-    expect(oauthSessionsRepository.upsert).toHaveBeenCalledWith(
+    expect(
+      oauthSessionsRepository.commitAuthorizationGrant,
+    ).toHaveBeenCalledWith(
       expect.objectContaining({
         tokens: expect.objectContaining({
           access_token: accessToken,
@@ -824,7 +842,8 @@ describe("oauthImplementations.exchangeToken", () => {
       oauthImplementations: impl.oauthImplementations,
       findByMcpServerAndUser: repos.oauthSessionsRepository
         .findByMcpServerAndUser as ReturnType<typeof vi.fn>,
-      upsert: repos.oauthSessionsRepository.upsert as ReturnType<typeof vi.fn>,
+      upsert: repos.oauthSessionsRepository
+        .commitAuthorizationGrant as ReturnType<typeof vi.fn>,
       compareAndSetExpectedState: repos.oauthSessionsRepository
         .compareAndSetExpectedState as ReturnType<typeof vi.fn>,
       findServerByUuid: repos.mcpServersRepository.findByUuid as ReturnType<
@@ -868,6 +887,7 @@ describe("oauthImplementations.exchangeToken", () => {
     findByMcpServerAndUser.mockResolvedValue({
       expected_state: stateFor(SERVER_UUID),
       uuid: "sess",
+      token_generation: 3,
       mcp_server_uuid: SERVER_UUID,
       code_verifier: "PKCE_VERIFIER",
       client_information: {
@@ -912,8 +932,9 @@ describe("oauthImplementations.exchangeToken", () => {
     expect(result.success).toBe(true);
     expect(upsert).toHaveBeenCalledTimes(1);
     expect(upsert).toHaveBeenCalledWith({
-      mcp_server_uuid: SERVER_UUID,
-      user_id: USER_ID,
+      credentialUuid: "sess",
+      observedGeneration: 3,
+      authorizationEpoch: expect.any(String),
       tokens: expect.objectContaining({
         access_token: "AT_xyz",
         token_type: "Bearer",
@@ -938,6 +959,7 @@ describe("oauthImplementations.exchangeToken", () => {
     findByMcpServerAndUser.mockResolvedValue({
       expected_state: stateFor(SERVER_UUID),
       uuid: "sess",
+      token_generation: 3,
       mcp_server_uuid: SERVER_UUID,
       code_verifier: "PKCE_VERIFIER",
       client_information: {
@@ -993,6 +1015,7 @@ describe("oauthImplementations.exchangeToken", () => {
     findByMcpServerAndUser.mockResolvedValue({
       expected_state: stateFor(SERVER_UUID),
       uuid: "sess",
+      token_generation: 3,
       mcp_server_uuid: SERVER_UUID,
       code_verifier: "PKCE_VERIFIER",
       client_information: { client_id: "client-1" },
