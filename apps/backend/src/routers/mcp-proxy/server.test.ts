@@ -84,7 +84,10 @@ describe("direct Inspector proxy persisted OAuth", () => {
     );
     process.env.APP_URL = "https://metamcp.example";
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   it("preserves the real HTTP session and reopens its receive channel after rotation", async () => {
     const h = directFixture("STREAMABLE_HTTP");
@@ -212,7 +215,7 @@ describe("direct Inspector proxy persisted OAuth", () => {
     }
   });
 
-  it.each([false, true])(
+  it.each([undefined, 429, 503])(
     "hands off the exclusive session GET while draining POST responses, receive failure=%s",
     async (failHandoff) => {
       const h = directFixture("STREAMABLE_HTTP");
@@ -236,8 +239,8 @@ describe("direct Inspector proxy persisted OAuth", () => {
             headers.get("authorization") === "Bearer token-5"
           ) {
             failedOnce = true;
-            getStatuses.push(503);
-            return new Response(null, { status: 503 });
+            getStatuses.push(failHandoff);
+            return new Response(null, { status: failHandoff });
           }
           activeGets++;
           getStatuses.push(200);
@@ -312,7 +315,7 @@ describe("direct Inspector proxy persisted OAuth", () => {
         });
         if (failHandoff) {
           await expect(next).rejects.toMatchObject({
-            diagnostic: { httpStatus: 503 },
+            diagnostic: { httpStatus: failHandoff },
           });
           expect(activeGets).toBe(0);
           expect(posts).toEqual([1, 2]);
@@ -338,12 +341,184 @@ describe("direct Inspector proxy persisted OAuth", () => {
         } else expect(posts).toEqual([1, 2, 3]);
         await vi.waitFor(() => expect(oldPostSignal?.aborted).toBe(true));
         expect(activeGets).toBe(1);
-        expect(getStatuses).toEqual(failHandoff ? [200, 503, 200] : [200, 200]);
+        expect(getStatuses).toEqual(
+          failHandoff ? [200, failHandoff, 200] : [200, 200],
+        );
       } finally {
         finishPost?.();
         await transport.close();
       }
       expect(activeGets).toBe(0);
+    },
+  );
+
+  it.each(["released", "persistent", "cancelled", "deadline", "late_response"])(
+    "bounds receive handoff 409 retries with remote release=%s",
+    async (mode) => {
+      vi.useFakeTimers();
+      const h = directFixture("STREAMABLE_HTTP");
+      let remoteGetOpen = false;
+      let attempts = 0;
+      let lateBodyCancelled = false;
+      let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+      let finishPost: (() => void) | undefined;
+      let oldPostSignal: AbortSignal | null | undefined;
+      const receiverSignals: (AbortSignal | null | undefined)[] = [];
+      const posts: number[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const headers = new Headers(init?.headers);
+        if (init?.method === "GET") {
+          if (headers.get("authorization") === "Bearer token-5") {
+            attempts++;
+            receiverSignals.push(init?.signal);
+            if (mode === "cancelled" && attempts === 1)
+              cancelTimer = setTimeout(() => {
+                void credentialTransportRegistry.invalidate(
+                  "credential-lifecycle",
+                );
+              }, 5);
+            if (mode === "deadline" && attempts === 2)
+              return new Promise<Response>(() => {});
+            if (mode === "late_response" && attempts === 2) {
+              vi.setSystemTime(Date.now() + 300);
+              return new Response(
+                new ReadableStream({
+                  cancel() {
+                    lateBodyCancelled = true;
+                  },
+                }),
+                { headers: { "content-type": "text/event-stream" } },
+              );
+            }
+            if (remoteGetOpen || mode !== "released")
+              return new Response(null, { status: 409 });
+          }
+          remoteGetOpen = true;
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => {
+                    const release = () => {
+                      remoteGetOpen = false;
+                      controller.close();
+                    };
+                    // Local abort is immediate; the server slot is released later.
+                    if (mode === "released") setTimeout(release, 10);
+                    else release();
+                  },
+                  { once: true },
+                );
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        const message = JSON.parse(String(init?.body));
+        if (message.method === "notifications/initialized")
+          return new Response(null, { status: 202 });
+        posts.push(message.id);
+        if (message.id === 2) {
+          oldPostSignal = init?.signal;
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                let done = false;
+                finishPost = () => {
+                  if (done) return;
+                  done = true;
+                  controller.enqueue(
+                    new TextEncoder().encode(
+                      'data: {"jsonrpc":"2.0","id":2,"result":{"completed":true}}\n\n',
+                    ),
+                  );
+                  controller.close();
+                };
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return Response.json(
+          { jsonrpc: "2.0", id: message.id, result: {} },
+          {
+            headers: message.id === 1 ? { "mcp-session-id": "session-a" } : {},
+          },
+        );
+      });
+      const transport = await h.create();
+      const onmessage = vi.fn();
+      transport.onmessage = onmessage;
+      try {
+        await transport.send({ jsonrpc: "2.0", id: 1, method: "initialize" });
+        await transport.send({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        });
+        await vi.waitFor(() => expect(remoteGetOpen).toBe(true));
+        await transport.send({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "long/operation",
+        });
+        h.rotate();
+        const startedAt = Date.now();
+        const next = transport.send({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "other/operation",
+        });
+        const outcome = next.then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        await vi.runAllTimersAsync();
+        if (mode === "released") {
+          expect(await outcome).toBeUndefined();
+          expect(attempts).toBe(2);
+          expect(posts).toEqual([1, 2, 3]);
+        } else {
+          expect(await outcome).toMatchObject(
+            mode === "persistent"
+              ? { diagnostic: { httpStatus: 409 } }
+              : {
+                  failureCode:
+                    mode === "cancelled"
+                      ? "reauthorization_required"
+                      : "timeout",
+                },
+          );
+          expect(attempts).toBe(
+            mode === "persistent" ? 3 : mode === "cancelled" ? 1 : 2,
+          );
+          expect(posts).toEqual([1, 2]);
+          expect(receiverSignals.every((signal) => signal?.aborted)).toBe(true);
+          expect(remoteGetOpen).toBe(false);
+        }
+        expect(Date.now() - startedAt).toBeLessThan(1000);
+        if (mode === "late_response") expect(lateBodyCancelled).toBe(true);
+        expect(sessions.compareAndSetRefreshedTokens).not.toHaveBeenCalled();
+        if (mode !== "cancelled") {
+          expect(oldPostSignal?.aborted).toBe(false);
+          finishPost?.();
+          await vi.waitFor(() =>
+            expect(onmessage).toHaveBeenCalledWith(
+              { jsonrpc: "2.0", id: 2, result: { completed: true } },
+              undefined,
+            ),
+          );
+        } else {
+          expect(oldPostSignal?.aborted).toBe(true);
+          await vi.advanceTimersByTimeAsync(100);
+          expect(attempts).toBe(1);
+        }
+      } finally {
+        clearTimeout(cancelTimer);
+        finishPost?.();
+        await transport.close();
+        await vi.runAllTimersAsync();
+      }
     },
   );
 

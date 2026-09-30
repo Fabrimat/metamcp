@@ -21,6 +21,57 @@ import {
   CredentialAwareHttpTransport,
 } from "./credential-aware-http-transport";
 
+/** Remote GET release can lag the local abort. Only this idempotent receive
+ * handoff retries 409: three attempts, 25/50 ms backoff, 250 ms total budget. */
+async function fetchReceiveHandoff(
+  fetchImpl: FetchLike,
+  input: string | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  const budget = new AbortController();
+  const signal = init?.signal
+    ? AbortSignal.any([init.signal, budget.signal])
+    : budget.signal;
+  const deadlineAt = Date.now() + 250;
+  const budgetTimer = setTimeout(() => budget.abort(), 250);
+  let backoffTimer: ReturnType<typeof setTimeout> | undefined;
+  const interruptedError = () =>
+    new OAuthExecutionError(
+      init?.signal?.aborted ? "reauthorization_required" : "timeout",
+    );
+  let onAbort!: () => void;
+  const interrupted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(interruptedError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  const run = async () => {
+    for (let attempt = 0; ; attempt++) {
+      if (signal.aborted || Date.now() >= deadlineAt) throw interruptedError();
+      const response = await fetchImpl(input, { ...init, signal });
+      if (signal.aborted || Date.now() >= deadlineAt) {
+        await response.body?.cancel().catch(() => {});
+        throw interruptedError();
+      }
+      if (response.status !== 409 || attempt === 2) return response;
+      await response.body?.cancel().catch(() => {});
+      const delayMs = attempt === 0 ? 25 : 50;
+      if (Date.now() + delayMs >= deadlineAt)
+        throw new OAuthExecutionError("timeout");
+      await new Promise<void>((resolve) => {
+        backoffTimer = setTimeout(resolve, delayMs);
+      });
+    }
+  };
+  try {
+    return await Promise.race([run(), interrupted]);
+  } finally {
+    clearTimeout(budgetTimer);
+    clearTimeout(backoffTimer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function createDirectHttpTransport(
   req: Request,
 ): Promise<Transport> {
@@ -140,8 +191,16 @@ export async function createDirectHttpTransport(
             await receiveOwner?.stop();
             if (!receiveAllowed) return;
             receiveOwner = owner;
+            let handoffPending = Boolean(state.sessionId);
             receiver = new StreamableHTTPClientTransport(url, {
-              fetch: canonicalFetch,
+              fetch: (input, init) => {
+                // SDK reconnects after startup are not handoff attempts.
+                const handoff = handoffPending;
+                handoffPending = false;
+                return handoff
+                  ? fetchReceiveHandoff(canonicalFetch, input, init)
+                  : canonicalFetch(input, init);
+              },
               sessionId: delegate.sessionId,
             });
             receiver.onmessage = (message) => delegate.onmessage?.(message);
