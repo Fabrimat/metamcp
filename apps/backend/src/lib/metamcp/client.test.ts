@@ -1,6 +1,8 @@
 import type { ServerParameters } from "@repo/zod-types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { OAuthCredentialSnapshot } from "../../db/repositories/oauth-sessions.repo";
+
 vi.mock("@/utils/logger", () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
@@ -36,7 +38,10 @@ vi.mock("../oauth-upstream/refresh-coordinator", () => ({
 // Capture what createMetaMcpClient hands to the SDK transports so tests
 // can assert on the Authorization header without depending on the real
 // SDK transport's internal (unexported) state.
-vi.mock("@modelcontextprotocol/sdk/client/streamableHttp.js", () => {
+vi.mock("@modelcontextprotocol/sdk/client/streamableHttp.js", async () => {
+  const actual = await vi.importActual<
+    typeof import("@modelcontextprotocol/sdk/client/streamableHttp.js")
+  >("@modelcontextprotocol/sdk/client/streamableHttp.js");
   class StreamableHTTPClientTransport {
     static instances: StreamableHTTPClientTransport[] = [];
     url: URL;
@@ -50,10 +55,13 @@ vi.mock("@modelcontextprotocol/sdk/client/streamableHttp.js", () => {
       await transportClose();
     }
   }
-  return { StreamableHTTPClientTransport };
+  return { ...actual, StreamableHTTPClientTransport };
 });
 
-vi.mock("@modelcontextprotocol/sdk/client/sse.js", () => {
+vi.mock("@modelcontextprotocol/sdk/client/sse.js", async () => {
+  const actual = await vi.importActual<
+    typeof import("@modelcontextprotocol/sdk/client/sse.js")
+  >("@modelcontextprotocol/sdk/client/sse.js");
   class SSEClientTransport {
     static instances: SSEClientTransport[] = [];
     url: URL;
@@ -65,7 +73,7 @@ vi.mock("@modelcontextprotocol/sdk/client/sse.js", () => {
     }
     async close() {}
   }
-  return { SSEClientTransport };
+  return { ...actual, SSEClientTransport };
 });
 
 // Controls what `client.connect(transport)` does per attempt, so tests can
@@ -85,7 +93,7 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => {
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
-import { connectMetaMcpClient } from "./client";
+import { type ConnectedClient, connectMetaMcpClient } from "./client";
 import { McpServerPool } from "./mcp-server-pool";
 import { executeMcpOperation } from "./operation-executor";
 
@@ -233,6 +241,94 @@ describe("canonical HTTP client preparation", () => {
 });
 
 describe("initialization shares the operation recovery budget", () => {
+  it("does not let post-refresh prewarming rotate or close the retry's short-lived credential", async () => {
+    const { CredentialManager } = await vi.importActual<
+      typeof import("../oauth-upstream/credential-manager")
+    >("../oauth-upstream/credential-manager");
+    let canonical: OAuthCredentialSnapshot = {
+      uuid: "credential-a",
+      mcp_server_uuid: "server-1",
+      user_id: "user-a",
+      authorization_state: "AUTHORIZED",
+      token_generation: 4,
+      auth_surface_revision: 1,
+      authorization_epoch: "epoch",
+      provider_subject: null,
+      tokens: {
+        access_token: "TOKEN_4",
+        refresh_token: "RT",
+        token_type: "Bearer",
+        expires_at: Date.now() + 120_000,
+      },
+      tokens_issued_at: new Date(),
+      client_information: { client_id: "client" },
+      code_verifier: null,
+      expected_state: null,
+      discovery_state: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+    };
+    refresh.mockImplementation(async () => {
+      canonical = {
+        ...canonical,
+        token_generation: canonical.token_generation + 1,
+        tokens: {
+          access_token: "ROTATED",
+          refresh_token: "RT",
+          token_type: "Bearer",
+          expires_at: Date.now() + 10_000,
+        },
+      };
+      return { kind: "refreshed", credential: canonical };
+    });
+    const manager = new CredentialManager({
+      repository: {
+        findCredential: vi.fn().mockImplementation(async () => canonical),
+      },
+      refreshCoordinator: { refresh },
+    });
+    prepare.mockImplementation(manager.prepare.bind(manager));
+    clientConnect.mockResolvedValue(undefined);
+    const params = makeServer({ oauth_user_id: "user-a" });
+    const pool = makePool();
+    const state = pool as unknown as { creatingIdleSessions: Set<string> };
+    const attempt = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        await vi.waitFor(() => expect(state.creatingIdleSessions.size).toBe(0));
+        throw Object.assign(new Error(""), { status: 401 });
+      })
+      .mockImplementationOnce(async (client: ConnectedClient) => {
+        const cleanup = vi.spyOn(client, "cleanup");
+        await vi.waitFor(() => expect(state.creatingIdleSessions.size).toBe(0));
+        expect(canonical.token_generation).toBe(5);
+        expect(client.tokenGeneration).toBe(canonical.token_generation);
+        expect(cleanup).not.toHaveBeenCalled();
+        return { ok: true };
+      });
+    try {
+      await expect(
+        executeMcpOperation(
+          {
+            operation: "tools/list",
+            sessionId: "refresh-prewarm",
+            serverUuid: params.uuid,
+            params,
+            deadlineAt: Date.now() + 5000,
+            retryOnTransportLoss: true,
+            attempt,
+          },
+          { pool },
+        ),
+      ).resolves.toEqual({ ok: true });
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(attempt).toHaveBeenCalledTimes(2);
+    } finally {
+      await vi.waitFor(() => expect(state.creatingIdleSessions.size).toBe(0));
+      await pool.cleanupAll();
+    }
+  });
+
   it("invalidates older pool owners when initialization itself rotates the credential", async () => {
     const params = makeServer({
       oauth_user_id: "user-a",

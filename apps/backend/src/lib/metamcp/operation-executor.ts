@@ -1,3 +1,5 @@
+import { SseError } from "@modelcontextprotocol/sdk/client/sse.js";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { ServerParameters } from "@repo/zod-types";
 
 import {
@@ -56,6 +58,14 @@ function httpStatus(error: unknown): unknown {
     diagnostic?: { httpStatus?: unknown };
   };
   return e.diagnostic?.httpStatus ?? e.status ?? e.statusCode;
+}
+
+function normalizeSdkHttpError(error: unknown): unknown {
+  // Only these transport classes define code as an HTTP status. Generic Error
+  // and JSON-RPC code fields must never enter the authentication classifier.
+  if (error instanceof StreamableHTTPError || error instanceof SseError)
+    return { status: error.code };
+  return error;
 }
 
 function transportLost(error: unknown): boolean {
@@ -140,10 +150,12 @@ export async function executeWithOAuthRecovery<T>(input: {
       } catch (error) {
         if (context.cancelled) throw new OAuthExecutionError("timeout");
         const generation = context.observed?.tokenGeneration;
+        const normalized = normalizeSdkHttpError(error);
+        const status = httpStatus(normalized);
         // Plain 403 is a permission error, even when accompanied by provider text.
         if (
-          httpStatus(error) === 401 &&
-          isStructuredUnauthorized(error) &&
+          status === 401 &&
+          isStructuredUnauthorized(normalized) &&
           params.type !== "STDIO" &&
           params.oauth_user_id &&
           generation !== undefined
@@ -179,7 +191,6 @@ export async function executeWithOAuthRecovery<T>(input: {
           await input.invalidateOlder?.(result.credential.token_generation);
           continue;
         }
-        const status = httpStatus(error);
         const lost =
           status === undefined
             ? transportLost(error)

@@ -334,7 +334,10 @@ export class McpServerPool {
         );
 
         // Create a new idle session to replace the one we just used (ASYNC - NON-BLOCKING)
-        this.createIdleSessionAsync(serverUuid, params, namespaceUuid);
+        // Do not start a separate proactive refresh while a reactive retry is
+        // using its freshly committed (possibly short-lived) credential.
+        if (recoveryContext?.allowProactiveRefresh !== false)
+          this.createIdleSessionAsync(serverUuid, params, namespaceUuid);
 
         return idleClient;
       }
@@ -445,7 +448,10 @@ export class McpServerPool {
     // Only pre-warm idle pool for servers that don't require forwarded headers.
     // Idle sessions are created without per-client headers, so they can't be
     // reused when per-client header forwarding is configured.
-    if (!serverRequiresForwardedHeaders(params)) {
+    if (
+      !serverRequiresForwardedHeaders(params) &&
+      recoveryContext?.allowProactiveRefresh !== false
+    ) {
       this.createIdleSessionAsync(serverUuid, params, namespaceUuid);
     }
 
@@ -1505,6 +1511,7 @@ export class McpServerPool {
       if (!params) continue;
       const sessionId = `health:${crypto.randomUUID()}`;
       const deadlineAt = Date.now() + 5000;
+      let pingedClient: ConnectedClient | undefined;
 
       try {
         await executeMcpOperation(
@@ -1515,10 +1522,12 @@ export class McpServerPool {
             params,
             deadlineAt,
             retryOnTransportLoss: true,
-            attempt: (connected) =>
-              connected.client.ping({
+            attempt: (connected) => {
+              pingedClient = connected;
+              return connected.client.ping({
                 timeout: Math.max(1, deadlineAt - Date.now()),
-              }),
+              });
+            },
           },
           { pool: this, healthCheck: true },
         );
@@ -1527,14 +1536,13 @@ export class McpServerPool {
           `Idle session health check failed for server ${serverUuid}, recreating...`,
         );
 
-        // Clean up the dead session
+        // Acquisition may have selected a different client while awaiting
+        // preparation. Only the client whose ping actually failed is ours to discard.
         try {
-          await client.cleanup();
+          if (pingedClient) await this.discardConnection(pingedClient);
         } catch {
           // Already dead, ignore cleanup errors
         }
-        if (this.idleSessions[cacheKey] === client)
-          delete this.idleSessions[cacheKey];
 
         // Reset error state so we can retry
         await serverErrorTracker.resetServerErrorState(serverUuid);

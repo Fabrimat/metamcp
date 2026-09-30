@@ -1,3 +1,5 @@
+import { SseError } from "@modelcontextprotocol/sdk/client/sse.js";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { ServerParameters } from "@repo/zod-types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -108,6 +110,52 @@ describe("pooled operation recovery", () => {
       attempt.mock.invocationCallOrder[0],
     );
   });
+
+  describe.each([
+    [
+      "StreamableHTTPError",
+      (status: number) => new StreamableHTTPError(status, ""),
+    ],
+    [
+      "SseError",
+      (status: number) =>
+        new SseError(
+          status,
+          "",
+          Object.assign(new Event("error"), { code: status, message: "" }),
+        ),
+    ],
+  ] as const)("real SDK %s", (_name, error) => {
+    it("refreshes a structured 401 from its HTTP code and retries once", async () => {
+      attempt.mockRejectedValueOnce(error(401));
+      await expect(execute()).resolves.toEqual({ ok: true });
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+      expect(attempt).toHaveBeenCalledTimes(2);
+    });
+    it.each([429, 503])(
+      "maps HTTP %s to a temporary failure without refreshing",
+      async (status) => {
+        attempt.mockRejectedValue(error(status));
+        await expect(execute()).rejects.toMatchObject({
+          failureCode: "temporary_upstream_failure",
+          diagnostic: { httpStatus: status },
+        });
+        expect(h.refresh).not.toHaveBeenCalled();
+        expect(attempt).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  it.each([401, 429, 503, -32603])(
+    "does not classify generic error code %s as an HTTP status",
+    async (code) => {
+      const error = Object.assign(new Error(""), { code });
+      attempt.mockRejectedValue(error);
+      await expect(execute()).rejects.toBe(error);
+      expect(h.refresh).not.toHaveBeenCalled();
+      expect(attempt).toHaveBeenCalledTimes(1);
+    },
+  );
   it("proactively refreshes an expiring canonical credential before the first arbitrary operation", async () => {
     const { CredentialManager } = await vi.importActual<
       typeof import("../oauth-upstream/credential-manager")

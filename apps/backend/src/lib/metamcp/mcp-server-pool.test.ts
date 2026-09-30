@@ -31,6 +31,89 @@ const makePool = () =>
 const key = "server-1\u0000";
 
 describe("idle health credential-aware operations", () => {
+  it("cleans the pinged replacement while the captured idle client belongs to a concurrent request", async () => {
+    const pool = new (McpServerPool as unknown as new (
+      idle: number,
+      total: number,
+      perServer: number,
+    ) => McpServerPool)(1, 100, 100);
+    const captured = {
+      client: { ping: vi.fn().mockResolvedValue({}) },
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    const replacementCleanup = vi.fn().mockResolvedValue(undefined);
+    const replacement = {
+      client: {
+        ping: vi
+          .fn()
+          .mockRejectedValue(Object.assign(new Error(""), { status: 503 })),
+      },
+      cleanup: replacementCleanup,
+    } as unknown as ConnectedClient;
+    const next = {
+      client: { ping: vi.fn().mockResolvedValue({}) },
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+    };
+    const state = pool as unknown as {
+      idleSessions: Record<string, ConnectedClient>;
+      serverParamsCache: Record<string, ServerParameters>;
+      creatingIdleSessions: Set<string>;
+      checkIdleSessionHealth(): Promise<void>;
+    };
+    state.idleSessions[key] = captured;
+    state.serverParamsCache[key] = params;
+    let release!: () => void;
+    let entered!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const preparing = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    prepare
+      .mockReset()
+      .mockImplementationOnce(async () => {
+        entered();
+        await blocked;
+        return { params };
+      })
+      .mockResolvedValue({ params });
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockResolvedValueOnce(replacement)
+      .mockResolvedValue(next);
+    const monitor = state.checkIdleSessionHealth();
+    try {
+      await preparing;
+      await expect(
+        pool.getSession("request", params.uuid, params),
+      ).resolves.toBe(captured);
+      await vi.waitFor(() => expect(state.idleSessions[key]).toBe(replacement));
+      release();
+      await monitor;
+      expect(replacement.client.ping).toHaveBeenCalledTimes(1);
+      expect(captured.client.ping).not.toHaveBeenCalled();
+      expect(replacementCleanup).toHaveBeenCalledTimes(1);
+      expect(captured.cleanup).not.toHaveBeenCalled();
+      expect(pool.getSessionConnections("request")?.[key]).toBe(captured);
+    } finally {
+      release();
+      await monitor;
+      await vi.waitFor(() => expect(state.creatingIdleSessions.size).toBe(0));
+      await pool.cleanupAll();
+    }
+  });
+
   it("discards a failed STDIO connection before replaying a safe operation", async () => {
     const pool = makePool();
     const first = {
