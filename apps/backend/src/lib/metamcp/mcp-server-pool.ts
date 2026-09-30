@@ -3,6 +3,12 @@ import { ServerParameters } from "@repo/zod-types";
 import logger from "@/utils/logger";
 
 import { configService } from "../config.service";
+import {
+  credentialManager,
+  type PreparedCredential,
+} from "../oauth-upstream/credential-manager";
+import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
+import { OAuthExecutionError } from "../oauth-upstream/oauth-errors";
 import { ConnectedClient, connectMetaMcpClient } from "./client";
 import { serverRequiresForwardedHeaders } from "./header-forwarding";
 import { metamcpLogStore } from "./log-store";
@@ -67,6 +73,10 @@ export class McpServerPool {
   // Per-server promise tails serialize administrative updates. Presence in the
   // map also blocks runtime acquisition until the final queued update finishes.
   private administrativeInvalidations: Map<string, Promise<void>> = new Map();
+
+  // Monotonic per-principal watermark fences connections finishing out of order.
+  private credentialGenerations: Record<string, number> = {};
+  private credentialInvalidations = new Map<string, Promise<void>>();
 
   // Session cleanup timer
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -215,6 +225,22 @@ export class McpServerPool {
     params: ServerParameters,
     namespaceUuid?: string,
   ): Promise<ConnectedClient | undefined> {
+    return this.getCredentialAwareSession(
+      sessionId,
+      serverUuid,
+      params,
+      namespaceUuid,
+      Date.now() + 30_000,
+    );
+  }
+
+  async getCredentialAwareSession(
+    sessionId: string,
+    serverUuid: string,
+    params: ServerParameters,
+    namespaceUuid: string | undefined,
+    deadlineAt: number,
+  ): Promise<ConnectedClient | undefined> {
     if (this.administrativeInvalidations.has(serverUuid)) {
       logger.warn(
         `Server ${serverUuid} is being administratively invalidated; deferring connection acquisition`,
@@ -222,6 +248,36 @@ export class McpServerPool {
       return undefined;
     }
     const cacheKey = connectionKey(serverUuid, params.oauth_user_id);
+    const prepared =
+      params.type === "STDIO"
+        ? { params }
+        : await credentialManager.prepare({
+            params,
+            deadlineAt,
+            refreshWindowMs: 60_000,
+          });
+    params = prepared.params;
+    if (prepared.tokenGeneration !== undefined && params.oauth_user_id) {
+      await this.invalidateCredentialConnections(
+        serverUuid,
+        params.oauth_user_id,
+        prepared.tokenGeneration,
+      );
+      if (
+        prepared.tokenGeneration < (this.credentialGenerations[cacheKey] ?? 0)
+      ) {
+        if (Date.now() >= deadlineAt) throw new OAuthExecutionError("timeout");
+        return this.getCredentialAwareSession(
+          sessionId,
+          serverUuid,
+          params,
+          namespaceUuid,
+          deadlineAt,
+        );
+      }
+    }
+    // Administrative changes can start while canonical preparation is awaiting DB.
+    if (this.administrativeInvalidations.has(serverUuid)) return undefined;
     // Update server params cache
     this.serverParamsCache[cacheKey] = params;
 
@@ -263,6 +319,7 @@ export class McpServerPool {
 
     // No idle session available — check per-server cap before spawning
     if (!this.canCreateConnectionForServer(serverUuid)) {
+      if (serverRequiresForwardedHeaders(params)) return undefined;
       // At cap: reuse the oldest active connection instead of spawning
       const reusable = this.findOldestActiveConnectionForKey(cacheKey);
       if (reusable) {
@@ -280,9 +337,25 @@ export class McpServerPool {
     }
 
     const generation = this.idleSessionGenerations[cacheKey] ?? 0;
-    const newClient = await this.createNewConnection(params, namespaceUuid);
+    const newClient = await this.createNewConnection(
+      params,
+      namespaceUuid,
+      prepared,
+    );
     if (!newClient) {
       return undefined;
+    }
+
+    if (this.isStaleCredential(cacheKey, newClient)) {
+      await newClient.cleanup();
+      if (Date.now() >= deadlineAt) throw new OAuthExecutionError("timeout");
+      return this.getCredentialAwareSession(
+        sessionId,
+        serverUuid,
+        params,
+        namespaceUuid,
+        deadlineAt,
+      );
     }
 
     if (
@@ -336,6 +409,7 @@ export class McpServerPool {
   private async createNewConnection(
     params: ServerParameters,
     namespaceUuid?: string,
+    preparedCredential?: PreparedCredential,
   ): Promise<ConnectedClient | undefined> {
     // Check connection limit before attempting to create
     if (!this.canCreateConnection()) {
@@ -354,47 +428,171 @@ export class McpServerPool {
       `Creating new connection for namespace ${namespaceUuid || "none"}`,
     );
 
-    const connectedClient = await connectMetaMcpClient(
-      params,
-      (exitCode, signal) => {
-        logger.info(
-          `Crash handler callback called for server ${params.name} (${params.uuid}) with namespace: ${namespaceUuid || "none"}`,
-        );
+    const prepared =
+      preparedCredential ??
+      (params.type === "STDIO"
+        ? { params }
+        : await credentialManager.prepare({
+            params,
+            deadlineAt: Date.now() + 30_000,
+            refreshWindowMs: 60_000,
+          }));
+    params = prepared.params;
+    const cacheKey = connectionKey(params.uuid, params.oauth_user_id);
+    if (prepared.tokenGeneration !== undefined && params.oauth_user_id) {
+      await this.invalidateCredentialConnections(
+        params.uuid,
+        params.oauth_user_id,
+        prepared.tokenGeneration,
+      );
+      if (
+        prepared.tokenGeneration < (this.credentialGenerations[cacheKey] ?? 0)
+      )
+        return undefined;
+    }
 
-        // Handle process crash - always set up crash handler
-        if (namespaceUuid) {
-          // If we have a namespace context, use it
-          this.handleServerCrash(
-            params.uuid,
-            namespaceUuid,
-            exitCode,
-            signal,
-          ).catch((error) => {
-            logger.error(
-              `Error handling server crash for ${params.uuid} in ${namespaceUuid}:`,
-              error,
-            );
-          });
-        } else {
-          // If no namespace context, still track the crash globally
-          this.handleServerCrashWithoutNamespace(
-            params.uuid,
-            exitCode,
-            signal,
-          ).catch((error) => {
-            logger.error(
-              `Error handling server crash for ${params.uuid} (no namespace):`,
-              error,
-            );
-          });
-        }
-      },
-    );
+    // Register the reservation before the handshake: terminal invalidation
+    // during initialize also fences the transport when it finishes later.
+    let invalidated = false;
+    const reservation: { client?: ConnectedClient } = {};
+    const unregister =
+      params.type !== "STDIO" && prepared.credentialUuid
+        ? credentialTransportRegistry.register(
+            prepared.credentialUuid,
+            crypto.randomUUID(),
+            async () => {
+              invalidated = true;
+              if (reservation.client) await reservation.client.cleanup();
+            },
+          )
+        : () => {};
+    let connectedClient: ConnectedClient | undefined;
+    try {
+      connectedClient = await connectMetaMcpClient(
+        params,
+        (exitCode, signal) => {
+          logger.info(
+            `Crash handler callback called for server ${params.name} (${params.uuid}) with namespace: ${namespaceUuid || "none"}`,
+          );
+
+          // Handle process crash - always set up crash handler
+          if (namespaceUuid) {
+            // If we have a namespace context, use it
+            this.handleServerCrash(
+              params.uuid,
+              namespaceUuid,
+              exitCode,
+              signal,
+            ).catch((error) => {
+              logger.error(
+                `Error handling server crash for ${params.uuid} in ${namespaceUuid}:`,
+                error,
+              );
+            });
+          } else {
+            // If no namespace context, still track the crash globally
+            this.handleServerCrashWithoutNamespace(
+              params.uuid,
+              exitCode,
+              signal,
+            ).catch((error) => {
+              logger.error(
+                `Error handling server crash for ${params.uuid} (no namespace):`,
+                error,
+              );
+            });
+          }
+        },
+        prepared,
+      );
+    } catch (error) {
+      unregister();
+      throw error;
+    }
     if (!connectedClient) {
+      unregister();
       return undefined;
     }
 
+    if (params.type === "STDIO") return connectedClient;
+    const ownedClient = connectedClient;
+    reservation.client = ownedClient;
+    const cleanup = connectedClient.cleanup.bind(connectedClient);
+    let closing: Promise<void> | undefined;
+    connectedClient.cleanup = () => {
+      if (!closing) {
+        this.detachClient(ownedClient);
+        closing = Promise.resolve().then(cleanup).finally(unregister);
+      }
+      return closing;
+    };
+    if (invalidated) {
+      await connectedClient.cleanup();
+      return undefined;
+    }
     return connectedClient;
+  }
+
+  private detachClient(client: ConnectedClient): void {
+    for (const [sessionId, servers] of Object.entries(this.activeSessions)) {
+      for (const [key, value] of Object.entries(servers)) {
+        if (value !== client) continue;
+        delete servers[key];
+        this.sessionToServers[sessionId]?.delete(key);
+      }
+    }
+    for (const [key, value] of Object.entries(this.idleSessions)) {
+      if (value === client) delete this.idleSessions[key];
+    }
+  }
+
+  private isStaleCredential(
+    cacheKey: string,
+    client: ConnectedClient,
+  ): boolean {
+    const current = this.credentialGenerations[cacheKey];
+    return current !== undefined && (client.tokenGeneration ?? -1) < current;
+  }
+
+  async invalidateCredentialConnections(
+    serverUuid: string,
+    oauthUserId: string,
+    olderThanGeneration: number,
+  ): Promise<void> {
+    const key = connectionKey(serverUuid, oauthUserId);
+    const generation = Math.max(
+      this.credentialGenerations[key] ?? 0,
+      olderThanGeneration,
+    );
+    this.credentialGenerations[key] = generation;
+    const stale = new Set<ConnectedClient>();
+    for (const servers of Object.values(this.activeSessions)) {
+      const client = servers[key];
+      if (client && this.isStaleCredential(key, client)) stale.add(client);
+    }
+    const idle = this.idleSessions[key];
+    if (idle && this.isStaleCredential(key, idle)) stale.add(idle);
+    for (const client of stale) this.detachClient(client);
+    // Detach all owners synchronously, but concurrent acquisitions must also
+    // await any already-started close before returning the new generation.
+    const previous = this.credentialInvalidations.get(key);
+    if (!stale.size) {
+      await previous;
+      return;
+    }
+    const closing = Promise.allSettled([
+      ...(previous ? [previous] : []),
+      ...[...stale].map((client) =>
+        Promise.resolve().then(() => client.cleanup()),
+      ),
+    ]).then(() => {});
+    this.credentialInvalidations.set(key, closing);
+    try {
+      await closing;
+    } finally {
+      if (this.credentialInvalidations.get(key) === closing)
+        this.credentialInvalidations.delete(key);
+    }
   }
 
   /**
@@ -428,7 +626,11 @@ export class McpServerPool {
       const newClient = await this.createNewConnection(params, namespaceUuid);
       if (newClient) {
         const currentGeneration = this.idleSessionGenerations[cacheKey] ?? 0;
-        if (!this.idleSessions[cacheKey] && currentGeneration === generation) {
+        if (
+          !this.idleSessions[cacheKey] &&
+          currentGeneration === generation &&
+          !this.isStaleCredential(cacheKey, newClient)
+        ) {
           this.idleSessions[cacheKey] = newClient;
           logger.info(`Created idle session for server ${serverUuid}`);
           metamcpLogStore.addLog(
@@ -492,7 +694,8 @@ export class McpServerPool {
         if (
           newClient &&
           !this.idleSessions[cacheKey] &&
-          currentGeneration === generation
+          currentGeneration === generation &&
+          !this.isStaleCredential(cacheKey, newClient)
         ) {
           this.idleSessions[cacheKey] = newClient;
           logger.info(

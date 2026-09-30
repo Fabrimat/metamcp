@@ -5,13 +5,19 @@ vi.mock("@/utils/logger", () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-// client.ts pulls in the DB-backed repositories transitively (directly,
-// and via server-error-tracker.ts). None of that is exercised by
-// refreshIfExpiringSoon or createMetaMcpClient (the two functions under
-// test here never call connectMetaMcpClient's DB-touching branches), so a
-// bare stub is enough to let the module graph load without a real
-// DATABASE_URL.
+// Canonical DB preparation is covered by credential-manager.test.ts.
+// Stub the transitive DB import; these tests exercise transport construction.
 vi.mock("../../db/index", () => ({ db: {}, pool: {} }));
+
+const { prepare } = vi.hoisted(() => ({ prepare: vi.fn() }));
+vi.mock("../oauth-upstream/credential-manager", () => ({
+  credentialManager: { prepare },
+}));
+beforeEach(() => {
+  prepare
+    .mockReset()
+    .mockImplementation(async ({ params }) => ({ params: { ...params } }));
+});
 
 const tryRefreshUpstreamTokens = vi.fn();
 vi.mock("../oauth-upstream/refresh-on-401", () => ({
@@ -68,11 +74,7 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => {
 
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-import {
-  connectMetaMcpClient,
-  createMetaMcpClient,
-  refreshIfExpiringSoon,
-} from "./client";
+import { connectMetaMcpClient } from "./client";
 import { McpServerPool } from "./mcp-server-pool";
 
 // The import above resolves, at runtime, to the mock class defined in the
@@ -133,163 +135,45 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve: () => release?.() };
 }
 
-describe("refreshIfExpiringSoon", () => {
+describe("canonical HTTP client preparation", () => {
   beforeEach(() => {
-    tryRefreshUpstreamTokens.mockReset();
+    prepare
+      .mockReset()
+      .mockImplementation(async ({ params }) => ({ params: { ...params } }));
+    clientConnect.mockReset().mockResolvedValue(undefined);
     MockStreamableHTTPClientTransport.instances.length = 0;
   });
-
-  it("refreshes exactly once when the token expires within the 60s buffer, and the next transport carries the new token", async () => {
-    tryRefreshUpstreamTokens.mockResolvedValue({
-      status: "refreshed",
-      tokens: {
-        access_token: "NEW_AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-        expires_at: Date.now() + 3600_000,
-      },
+  it("opens the transport with canonical tokens and tags the connection", async () => {
+    const params = makeServer({
+      oauth_user_id: "user-a",
+      oauth_tokens: { access_token: "STALE", token_type: "Bearer" },
     });
-
-    const serverParams = makeServer({
-      oauth_user_id: "user-1",
-      oauth_tokens: {
-        access_token: "OLD_AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-        expires_at: Date.now() + 10_000, // within the 60s buffer
+    prepare.mockResolvedValue({
+      params: {
+        ...params,
+        oauth_tokens: { access_token: "CANONICAL", token_type: "Bearer" },
       },
+      credentialUuid: "credential-a",
+      tokenGeneration: 7,
+      authorizationState: "AUTHORIZED",
     });
-
-    await refreshIfExpiringSoon(serverParams);
-
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledTimes(1);
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledWith(serverParams);
-    expect(serverParams.oauth_tokens?.access_token).toBe("NEW_AT");
-    expect(serverParams.oauth_user_id).toBe("user-1");
-
-    createMetaMcpClient(serverParams);
-    const built = MockStreamableHTTPClientTransport.instances.at(-1);
-    expect(built).toBeDefined();
-    expect(authHeaderOf(built)).toBe("Bearer NEW_AT");
+    const connected = await connectMetaMcpClient(params);
+    expect(authHeaderOf(MockStreamableHTTPClientTransport.instances[0])).toBe(
+      "Bearer CANONICAL",
+    );
+    expect(connected).toMatchObject({
+      credentialUuid: "credential-a",
+      tokenGeneration: 7,
+      oauthUserId: "user-a",
+    });
+    expect(params.oauth_tokens?.access_token).toBe("STALE");
   });
-
-  it("does not refresh when the token is far from expiry", async () => {
-    const serverParams = makeServer({
-      oauth_user_id: "user-1",
-      oauth_tokens: {
-        access_token: "AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-        expires_at: Date.now() + 3600_000,
-      },
-    });
-
-    await refreshIfExpiringSoon(serverParams);
-
-    expect(tryRefreshUpstreamTokens).not.toHaveBeenCalled();
-    expect(serverParams.oauth_tokens?.access_token).toBe("AT");
-  });
-
-  it("does not refresh when there is no refresh_token", async () => {
-    const serverParams = makeServer({
-      oauth_tokens: {
-        access_token: "AT",
-        token_type: "Bearer",
-        expires_at: Date.now() + 10_000,
-      },
-    });
-
-    await refreshIfExpiringSoon(serverParams);
-
-    expect(tryRefreshUpstreamTokens).not.toHaveBeenCalled();
-  });
-
-  it("does not refresh when expires_at is unknown", async () => {
-    const serverParams = makeServer({
-      oauth_tokens: {
-        access_token: "AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-      },
-    });
-
-    await refreshIfExpiringSoon(serverParams);
-
-    expect(tryRefreshUpstreamTokens).not.toHaveBeenCalled();
-  });
-
-  it("never refreshes a STDIO server, even with an expiring token and refresh_token on file", async () => {
-    const serverParams = makeServer({
-      type: "STDIO",
-      url: null,
-      command: "node",
-      oauth_tokens: {
-        access_token: "AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-        expires_at: Date.now() + 10_000,
-      },
-    });
-
-    await refreshIfExpiringSoon(serverParams);
-
-    expect(tryRefreshUpstreamTokens).not.toHaveBeenCalled();
-  });
-
-  it("does not refresh when OAuth tokens have no resolved principal", async () => {
-    const serverParams = makeServer({
-      oauth_tokens: {
-        access_token: "AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-        expires_at: Date.now() + 10_000,
-      },
-    });
-
-    await refreshIfExpiringSoon(serverParams);
-
-    expect(tryRefreshUpstreamTokens).not.toHaveBeenCalled();
-  });
-
-  it("swallows a refresh failure and leaves the connection attempt to proceed with the old token", async () => {
-    tryRefreshUpstreamTokens.mockRejectedValue(new Error("upstream down"));
-
-    const serverParams = makeServer({
-      oauth_user_id: "user-1",
-      oauth_tokens: {
-        access_token: "OLD_AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-        expires_at: Date.now() + 10_000,
-      },
-    });
-
-    await expect(refreshIfExpiringSoon(serverParams)).resolves.toBeUndefined();
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledTimes(1);
-    expect(serverParams.oauth_tokens?.access_token).toBe("OLD_AT");
-
-    createMetaMcpClient(serverParams);
-    const built = MockStreamableHTTPClientTransport.instances.at(-1);
-    expect(authHeaderOf(built)).toBe("Bearer OLD_AT");
-  });
-
-  it("does not swap tokens when the refresh helper reports a non-refreshed status", async () => {
-    tryRefreshUpstreamTokens.mockResolvedValue({ status: "no_refresh_token" });
-
-    const serverParams = makeServer({
-      oauth_user_id: "user-1",
-      oauth_tokens: {
-        access_token: "OLD_AT",
-        token_type: "Bearer",
-        refresh_token: "RT",
-        expires_at: Date.now() + 10_000,
-      },
-    });
-
-    await refreshIfExpiringSoon(serverParams);
-
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledTimes(1);
-    expect(serverParams.oauth_tokens?.access_token).toBe("OLD_AT");
+  it("does not open a transport when canonical authorization is terminal", async () => {
+    prepare.mockRejectedValue(new Error("terminal"));
+    await expect(connectMetaMcpClient(makeServer())).rejects.toThrow(
+      "terminal",
+    );
+    expect(MockStreamableHTTPClientTransport.instances).toHaveLength(0);
   });
 });
 
@@ -341,13 +225,8 @@ describe("connectMetaMcpClient — reactive 401-refresh cascade", () => {
     MockStreamableHTTPClientTransport.instances.length = 0;
   });
 
-  // Pins the fix for the fourth expires_at drop site: the pre-existing
-  // reactive 401-refresh cascade rebuilds serverParams.oauth_tokens
-  // field-by-field. McpServerPool.serverParamsCache holds a long-lived
-  // reference to this exact object and mutates it in place, so if this
-  // literal drops expires_at, the proactive gate goes dark for that
-  // cached instance after the very first reactive refresh.
-  it("carries expires_at from the refreshed tokens into serverParams.oauth_tokens", async () => {
+  // Legacy reactive refresh remains until Task 6; preparation now owns a copy.
+  it("preserves refreshed expiry in local params without mutating the caller", async () => {
     const NEW_EXPIRES_AT = Date.now() + 7200_000;
     tryRefreshUpstreamTokens.mockResolvedValue({
       status: "refreshed",
@@ -383,9 +262,19 @@ describe("connectMetaMcpClient — reactive 401-refresh cascade", () => {
     expect(connected).toBeDefined();
     expect(clientConnect).toHaveBeenCalledTimes(2);
     expect(tryRefreshUpstreamTokens).toHaveBeenCalledTimes(1);
-    expect(tryRefreshUpstreamTokens).toHaveBeenCalledWith(serverParams);
-    expect(serverParams.oauth_tokens?.access_token).toBe("NEW_AT");
-    expect(serverParams.oauth_tokens?.expires_at).toBe(NEW_EXPIRES_AT);
+    expect(tryRefreshUpstreamTokens).toHaveBeenCalledWith(
+      expect.objectContaining({
+        uuid: serverParams.uuid,
+        oauth_user_id: "user-1",
+      }),
+    );
+    expect(
+      tryRefreshUpstreamTokens.mock.calls[0][0].oauth_tokens.expires_at,
+    ).toBe(NEW_EXPIRES_AT);
+    expect(authHeaderOf(MockStreamableHTTPClientTransport.instances[1])).toBe(
+      "Bearer NEW_AT",
+    );
+    expect(serverParams.oauth_tokens?.access_token).toBe("OLD_AT");
     expect(serverParams.oauth_user_id).toBe("user-1");
   });
 });

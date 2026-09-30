@@ -60,6 +60,21 @@ vi.mock("../../db/index", () => ({
 import { getMcpServers } from "./fetch-metamcp";
 
 describe("getMcpServers — expires_at must survive into ServerParameters.oauth_tokens", () => {
+  it("carries canonical credential identity, generation and authorization state", async () => {
+    queryRows.mockResolvedValue([SERVER_ROW]);
+    findByMcpServerAndUser.mockResolvedValue({
+      uuid: "credential-a",
+      token_generation: 7,
+      authorization_state: "REVOKED",
+      tokens: null,
+    });
+    const servers = await getMcpServers("namespace-uuid");
+    expect(servers[SERVER_ROW.uuid]).toMatchObject({
+      oauth_credential_uuid: "credential-a",
+      oauth_token_generation: 7,
+      oauth_authorization_state: "REVOKED",
+    });
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     queryRows.mockResolvedValue([SERVER_ROW]);

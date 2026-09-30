@@ -122,6 +122,9 @@ export async function getMcpServers(
         stderr: "inherit" as IOType,
         oauth_tokens: oauthTokens,
         oauth_user_id: oauthUserId,
+        oauth_credential_uuid: oauthSession?.uuid,
+        oauth_token_generation: oauthSession?.token_generation,
+        oauth_authorization_state: oauthSession?.authorization_state,
         bearerToken: server.bearerToken,
       };
 

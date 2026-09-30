@@ -8,6 +8,10 @@ import { ServerParameters } from "@repo/zod-types";
 import logger from "@/utils/logger";
 
 import { oauthSessionsRepository } from "../../db/repositories";
+import {
+  credentialManager,
+  type PreparedCredential,
+} from "../oauth-upstream/credential-manager";
 import { tryRefreshUpstreamTokens } from "../oauth-upstream/refresh-on-401";
 import { recoverFromPostAuthRace } from "../oauth-upstream/retry-post-auth";
 import { isUpstreamUnauthorizedError } from "../oauth-upstream/token-exchange";
@@ -28,6 +32,9 @@ const EXPIRY_REFRESH_BUFFER_MS = 60_000;
 export interface ConnectedClient {
   client: Client;
   cleanup: () => Promise<void>;
+  credentialUuid?: string;
+  tokenGeneration?: number;
+  oauthUserId?: string;
   onProcessCrash?: (exitCode: number | null, signal: string | null) => void;
 }
 
@@ -168,87 +175,24 @@ export const createMetaMcpClient = (
   return { client, transport };
 };
 
-// Expiry-driven proactive refresh — runs BEFORE createMetaMcpClient builds
-// the transport (and its `Authorization: Bearer` header), so an
-// about-to-expire access_token never goes out on the wire in the first
-// place.
-//
-// Why this exists alongside the reactive 401-refresh cascade further down
-// in connectMetaMcpClient: that cascade is status-code-based, and status
-// codes are not a reliable signal for every upstream. Reclaim.ai's /mcp
-// returns a bare HTTP 403 — no WWW-Authenticate header, no OAuth error
-// envelope — for BOTH an expired access_token and a genuine permission
-// denial (verified live). `isUpstreamUnauthorizedError` deliberately does
-// NOT treat a bare 403 as an auth error (a pinned test enforces this,
-// because treating every 403 as one would burn rotating refresh tokens on
-// real permission denials), so the reactive cascade never fires for that
-// class of upstream — an expired token just sits there silently. Refresh
-// for those upstreams has to be driven by the persisted expiry, before
-// the request goes out, since no status code ever arrives to trigger it.
-//
-// Deliberately cheap on the common path: STDIO servers, servers with no
-// known expires_at, and servers with no refresh_token all return on the
-// first failing check below with no DB or network call.
-export async function refreshIfExpiringSoon(
-  serverParams: ServerParameters,
-): Promise<void> {
-  const isHttpServer =
-    serverParams.type === "SSE" || serverParams.type === "STREAMABLE_HTTP";
-  const tokens = serverParams.oauth_tokens;
-  if (
-    !isHttpServer ||
-    !serverParams.oauth_user_id ||
-    !tokens?.refresh_token ||
-    typeof tokens.expires_at !== "number" ||
-    tokens.expires_at - Date.now() >= EXPIRY_REFRESH_BUFFER_MS
-  ) {
-    return;
-  }
-
-  logger.info(
-    `[oauth] access token expiring; proactive refresh — server=${serverParams.uuid}`,
-  );
-
-  // A refresh failure must NOT block the connection attempt — proceed with
-  // the existing (possibly-expired) token below; it may still work (clock
-  // skew, an upstream that ignores its own expires_in), and failing closed
-  // here would turn a working server into a broken one over a transient
-  // refresh-endpoint hiccup. The reactive 401-refresh cascade further down
-  // is still there as a second line of defence if this attempt does 401.
-  try {
-    const refresh = await tryRefreshUpstreamTokens(serverParams);
-    if (refresh.status === "refreshed" && refresh.tokens) {
-      serverParams.oauth_tokens = {
-        access_token: refresh.tokens.access_token,
-        token_type: refresh.tokens.token_type,
-        expires_in: refresh.tokens.expires_in,
-        expires_at: refresh.tokens.expires_at,
-        scope:
-          typeof refresh.tokens.scope === "string"
-            ? refresh.tokens.scope
-            : undefined,
-        refresh_token:
-          typeof refresh.tokens.refresh_token === "string"
-            ? refresh.tokens.refresh_token
-            : undefined,
-      };
-      logger.info(`[oauth] proactive refresh succeeded — server=${serverParams.uuid}`);
-    } else {
-      logger.warn(
-        `[oauth] proactive refresh did not update tokens — server=${serverParams.uuid} ` +
-          `status=${refresh.status}${refresh.error ? ` error=${refresh.error}` : ""}`,
-      );
-    }
-  } catch {
-    logger.error(`[oauth] proactive refresh threw — server=${serverParams.uuid}`);
-  }
-}
-
 export const connectMetaMcpClient = async (
   serverParams: ServerParameters,
   onProcessCrash?: (exitCode: number | null, signal: string | null) => void,
+  preparedCredential?: PreparedCredential,
 ): Promise<ConnectedClient | undefined> => {
   const waitFor = 5000;
+  // Pool acquisition can supply the preparation it just performed. Direct
+  // callers must canonicalize before constructing any HTTP transport.
+  const prepared =
+    preparedCredential ??
+    (serverParams.type === "STDIO"
+      ? { params: serverParams }
+      : await credentialManager.prepare({
+          params: serverParams,
+          deadlineAt: Date.now() + 30_000,
+          refreshWindowMs: EXPIRY_REFRESH_BUFFER_MS,
+        }));
+  serverParams = prepared.params;
 
   // Get max attempts from server error tracker instead of hardcoding
   const maxAttempts = await serverErrorTracker.getServerMaxAttempts(
@@ -288,13 +232,6 @@ export const connectMetaMcpClient = async (
       const wasInErrorState = await serverErrorTracker.isServerInErrorState(
         serverParams.uuid,
       );
-
-      // Expiry-driven proactive refresh — must run before
-      // createMetaMcpClient builds the transport's Authorization header.
-      // See refreshIfExpiringSoon's doc comment for why the reactive
-      // 401-refresh cascade below cannot substitute for this on every
-      // upstream.
-      if (!reactiveRefreshUsed) await refreshIfExpiringSoon(serverParams);
 
       const result = createMetaMcpClient(serverParams);
       client = result.client;
@@ -353,6 +290,9 @@ export const connectMetaMcpClient = async (
       const connectedClient = client;
       return {
         client: connectedClient,
+        credentialUuid: prepared.credentialUuid,
+        tokenGeneration: prepared.tokenGeneration,
+        oauthUserId: serverParams.oauth_user_id,
         cleanup: async () => {
           await connectedTransport.close();
           await connectedClient.close();
@@ -483,7 +423,9 @@ export const connectMetaMcpClient = async (
               `status=${refresh.status}${refresh.error ? ` error=${refresh.error}` : ""}`,
           );
         } catch {
-          logger.error(`[oauth] upstream 401 refresh threw — server=${serverParams.uuid}`);
+          logger.error(
+            `[oauth] upstream 401 refresh threw — server=${serverParams.uuid}`,
+          );
         }
       }
 
@@ -527,7 +469,9 @@ export const connectMetaMcpClient = async (
             tokensIssuedAt: tokensRecentlyTouchedAt,
           });
           if (recovery.kind === "succeeded") {
-            logger.info(`[oauth] post-auth race recovered — server=${serverParams.uuid}`);
+            logger.info(
+              `[oauth] post-auth race recovered — server=${serverParams.uuid}`,
+            );
             // recovery.value is undefined only when attemptConnect saw
             // the server flip to ERROR state mid-retry; treat as terminal.
             return recovery.value ?? undefined;
@@ -543,7 +487,9 @@ export const connectMetaMcpClient = async (
           // recovery.kind === "skipped" → out-of-window or non-retryable;
           // no log line here, fall through to the normal retry path.
         } catch {
-          logger.error(`[oauth] post-auth race recovery threw — server=${serverParams.uuid}`);
+          logger.error(
+            `[oauth] post-auth race recovery threw — server=${serverParams.uuid}`,
+          );
         }
       }
 

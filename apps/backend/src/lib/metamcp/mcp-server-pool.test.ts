@@ -1,6 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ServerParameters } from "@repo/zod-types";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ConnectedClient } from "./client";
+import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
+import { ConnectedClient, connectMetaMcpClient } from "./client";
 import { McpServerPool } from "./mcp-server-pool";
 
 vi.mock("../config.service", () => ({
@@ -8,6 +10,10 @@ vi.mock("../config.service", () => ({
 }));
 vi.mock("./client", () => ({ connectMetaMcpClient: vi.fn() }));
 vi.mock("./server-error-tracker", () => ({ serverErrorTracker: {} }));
+const { prepare } = vi.hoisted(() => ({ prepare: vi.fn() }));
+vi.mock("../oauth-upstream/credential-manager", () => ({
+  credentialManager: { prepare },
+}));
 
 const makePool = () =>
   new (McpServerPool as unknown as new (
@@ -17,6 +23,252 @@ const makePool = () =>
   ) => McpServerPool)(1, 2, 2);
 
 const key = "server-1\u0000";
+
+describe("McpServerPool canonical generations", () => {
+  const pools: McpServerPool[] = [];
+  const params: ServerParameters = {
+    uuid: "server-1",
+    name: "server",
+    description: "",
+    status: "active",
+    stderr: "inherit",
+    type: "STREAMABLE_HTTP",
+    url: "https://provider.test/mcp",
+    created_at: "2026-09-29",
+    oauth_user_id: "user-a",
+  };
+  const aKey = "server-1\u0000user-a";
+  const bKey = "server-1\u0000user-b";
+  function client(generation: number, user = "user-a") {
+    return {
+      credentialUuid: user === "user-a" ? "credential-a" : "credential-b",
+      tokenGeneration: generation,
+      oauthUserId: user,
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+  }
+  function prepared(generation: number) {
+    return {
+      params: {
+        ...params,
+        oauth_credential_uuid: "credential-a",
+        oauth_token_generation: generation,
+        oauth_authorization_state: "AUTHORIZED",
+      },
+      credentialUuid: "credential-a",
+      tokenGeneration: generation,
+      authorizationState: "AUTHORIZED",
+    };
+  }
+  function pool() {
+    const p = new (McpServerPool as unknown as new (
+      idle: number,
+      total: number,
+      per: number,
+    ) => McpServerPool)(0, 100, 100);
+    pools.push(p);
+    // Deterministic tests explicitly own the idle slots instead of background prewarming.
+    vi.spyOn(
+      p as unknown as { createIdleSessionAsync: () => void },
+      "createIdleSessionAsync",
+    ).mockImplementation(() => {});
+    return p;
+  }
+  beforeEach(() => {
+    prepare.mockReset();
+    vi.mocked(connectMetaMcpClient).mockReset();
+  });
+  afterEach(async () => {
+    await Promise.all(pools.map((p) => p.cleanupAll()));
+    pools.length = 0;
+  });
+
+  it("closes active and idle older generations only for the matching principal before returning", async () => {
+    const p = pool();
+    const activeA = client(6);
+    const idleA = client(6);
+    const activeB = client(6, "user-b");
+    const current = client(7);
+    const state = p as unknown as {
+      activeSessions: Record<string, Record<string, ConnectedClient>>;
+      idleSessions: Record<string, ConnectedClient>;
+    };
+    state.activeSessions = {
+      old: { [aKey]: activeA },
+      other: { [bKey]: activeB },
+    };
+    state.idleSessions = { [aKey]: idleA };
+    prepare.mockResolvedValue(prepared(7));
+    vi.mocked(connectMetaMcpClient).mockResolvedValue(current);
+    const returned = await p.getCredentialAwareSession(
+      "new",
+      params.uuid,
+      params,
+      undefined,
+      Date.now() + 1000,
+    );
+    expect(returned).toBe(current);
+    expect(activeA.cleanup).toHaveBeenCalledTimes(1);
+    expect(idleA.cleanup).toHaveBeenCalledTimes(1);
+    expect(activeB.cleanup).not.toHaveBeenCalled();
+  });
+  it("discards generation six finishing after generation seven and returns the winner", async () => {
+    const p = pool();
+    let resolve!: (value: ConnectedClient) => void;
+    const pending = new Promise<ConnectedClient>((res) => {
+      resolve = res;
+    });
+    let started!: () => void;
+    const creationStarted = new Promise<void>((res) => {
+      started = res;
+    });
+    const stale = client(6);
+    const current = client(7);
+    const staleClose = stale.cleanup;
+    prepare.mockResolvedValueOnce(prepared(6)).mockResolvedValue(prepared(7));
+    vi.mocked(connectMetaMcpClient)
+      .mockImplementationOnce(() => {
+        started();
+        return pending;
+      })
+      .mockResolvedValue(current);
+    const old = p.getCredentialAwareSession(
+      "session",
+      params.uuid,
+      params,
+      undefined,
+      Date.now() + 1000,
+    );
+    await creationStarted;
+    expect(
+      await p.getCredentialAwareSession(
+        "session",
+        params.uuid,
+        params,
+        undefined,
+        Date.now() + 1000,
+      ),
+    ).toBe(current);
+    resolve(stale);
+    await expect(old).resolves.toBe(current);
+    expect(staleClose).toHaveBeenCalledTimes(1);
+  });
+  it("reloads canonical state before active reuse and rejects terminal state", async () => {
+    const p = pool();
+    const current = client(7);
+    prepare
+      .mockResolvedValueOnce(prepared(7))
+      .mockRejectedValueOnce(new Error("terminal"));
+    vi.mocked(connectMetaMcpClient).mockResolvedValue(current);
+    await p.getSession("session", params.uuid, params);
+    await expect(p.getSession("session", params.uuid, params)).rejects.toThrow(
+      "terminal",
+    );
+  });
+  it("rechecks a prepared generation overtaken while old transports are closing", async () => {
+    const p = pool();
+    const old = client(5);
+    const current = client(7);
+    let release!: () => void;
+    let started!: () => void;
+    const startedClosing = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const closing = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    old.cleanup = vi.fn(async () => {
+      started();
+      await closing;
+    });
+    (
+      p as unknown as { idleSessions: Record<string, ConnectedClient> }
+    ).idleSessions = { [aKey]: old };
+    prepare.mockResolvedValueOnce(prepared(6)).mockResolvedValue(prepared(7));
+    vi.mocked(connectMetaMcpClient)
+      .mockResolvedValueOnce(current)
+      .mockImplementation(async () => client(7));
+    const first = p.getSession("same", params.uuid, params);
+    await startedClosing;
+    const second = p.getSession("same", params.uuid, params);
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+    release();
+    const results = await Promise.all([first, second]);
+    expect(results).toEqual([current, current]);
+  });
+  it("closes a pending handshake when its credential was invalidated before it finished", async () => {
+    const p = pool();
+    const late = client(7);
+    const rawClose = late.cleanup;
+    let finish!: (client: ConnectedClient) => void;
+    let started!: () => void;
+    const startedConnecting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = new Promise<ConnectedClient>((resolve) => {
+      finish = resolve;
+    });
+    prepare.mockResolvedValue(prepared(7));
+    vi.mocked(connectMetaMcpClient).mockImplementation(() => {
+      started();
+      return pending;
+    });
+    const acquisition = p.getSession("same", params.uuid, params);
+    await startedConnecting;
+    await credentialTransportRegistry.invalidate("credential-a");
+    finish(late);
+    await expect(acquisition).resolves.toBeUndefined();
+    expect(rawClose).toHaveBeenCalledTimes(1);
+    expect(p.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+  });
+  it("registers active and idle clients and unregisters normal closes", async () => {
+    const p = pool();
+    const active = client(7);
+    const idle = client(7);
+    const activeClose = active.cleanup;
+    const idleClose = idle.cleanup;
+    prepare.mockResolvedValue(prepared(7));
+    vi.mocked(connectMetaMcpClient)
+      .mockResolvedValueOnce(active)
+      .mockResolvedValueOnce(idle);
+    await p.getSession("session", params.uuid, params);
+    await p.ensureIdleSessions({ [params.uuid]: params });
+    await credentialTransportRegistry.invalidate("credential-a");
+    expect(activeClose).toHaveBeenCalledTimes(1);
+    expect(idleClose).toHaveBeenCalledTimes(1);
+    expect(p.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+    const normal = client(7);
+    const rawClose = normal.cleanup;
+    vi.mocked(connectMetaMcpClient).mockResolvedValue(normal);
+    await p.getSession("next", params.uuid, params);
+    const wrappedClose = vi.spyOn(normal, "cleanup");
+    await normal.cleanup();
+    await credentialTransportRegistry.invalidate("credential-a");
+    expect(rawClose).toHaveBeenCalledTimes(1);
+    expect(wrappedClose).toHaveBeenCalledTimes(1);
+  });
+  it("does not share forwarded credentials at the per-server cap", async () => {
+    const p = new (McpServerPool as unknown as new (
+      idle: number,
+      total: number,
+      per: number,
+    ) => McpServerPool)(0, 100, 1);
+    pools.push(p);
+    const forwarded = {
+      ...params,
+      forward_headers: { authorization: "x-auth" },
+    };
+    prepare.mockImplementation(async ({ params }) => ({
+      ...prepared(7),
+      params,
+    }));
+    vi.mocked(connectMetaMcpClient).mockResolvedValue(client(7));
+    await p.getSession("first", params.uuid, forwarded);
+    await expect(
+      p.getSession("second", params.uuid, forwarded),
+    ).resolves.toBeUndefined();
+  });
+});
 
 describe("McpServerPool shared connections", () => {
   const pools: McpServerPool[] = [];
