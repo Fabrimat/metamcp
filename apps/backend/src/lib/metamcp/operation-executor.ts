@@ -252,7 +252,11 @@ export async function executeMcpOperation<T>(
     executorEnabled ? "credential-aware" : "legacy",
     async () => {
       if (!executorEnabled) {
-        await pool.cleanupServerSessions?.(input.serverUuid);
+        await pool.evictIncompatibleConnectionsForKey(
+          input.serverUuid,
+          input.params.oauth_user_id,
+          "legacy",
+        );
         const legacy = await pool.getLegacySession(
           input.sessionId,
           input.serverUuid,

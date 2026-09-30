@@ -292,6 +292,54 @@ describe("OAuthRefreshCoordinator decisions", () => {
     );
   });
 
+  it("promotes an existing reauthorization-required credential to revoked", async () => {
+    const h = makeRefreshHarness();
+    h.repository.findCredential.mockResolvedValue(
+      credential({ authorization_state: "REAUTHORIZATION_REQUIRED" }),
+    );
+    h.repository.compareAndSetTerminalAuthorization.mockResolvedValue(
+      credential({ authorization_state: "REVOKED", tokens: null }),
+    );
+    await expect(
+      h.coordinator.markTerminal({
+        key,
+        observedGeneration: 3,
+        deadlineAt: Date.now() + 1_000,
+        reason: "revoked",
+      }),
+    ).resolves.toMatchObject({
+      kind: "terminal",
+      credential: { authorization_state: "REVOKED" },
+    });
+    expect(
+      h.repository.compareAndSetTerminalAuthorization,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({ state: "REVOKED", observedGeneration: 3 }),
+      expect.anything(),
+    );
+  });
+
+  it("keeps an existing revoked credential idempotently revoked", async () => {
+    const h = makeRefreshHarness();
+    h.repository.findCredential.mockResolvedValue(
+      credential({ authorization_state: "REVOKED", tokens: null }),
+    );
+    await expect(
+      h.coordinator.markTerminal({
+        key,
+        observedGeneration: 3,
+        deadlineAt: Date.now() + 1_000,
+        reason: "revoked",
+      }),
+    ).resolves.toMatchObject({
+      kind: "terminal",
+      credential: { authorization_state: "REVOKED" },
+    });
+    expect(
+      h.repository.compareAndSetTerminalAuthorization,
+    ).not.toHaveBeenCalled();
+  });
+
   it("never posts for terminal canonical state even with an older observed generation", async () => {
     const h = makeRefreshHarness();
     h.repository.findCredential.mockResolvedValue(

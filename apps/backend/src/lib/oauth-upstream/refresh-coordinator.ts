@@ -244,7 +244,13 @@ export class OAuthRefreshCoordinator {
           return { kind: "already_current", credential };
         if (credential.token_generation !== input.observedGeneration)
           return failure("protocol_error");
-        if (isTerminal(credential)) return terminal(credential);
+        if (isTerminal(credential)) {
+          if (
+            input.reason !== "revoked" ||
+            credential.authorization_state === "REVOKED"
+          )
+            return terminal(credential);
+        }
         return this.persistAndInvalidateTerminal(
           input,
           credential,

@@ -38,6 +38,7 @@ vi.mock("./mcp-server-pool", () => ({
       _mode: string,
       task: () => Promise<unknown>,
     ) => task(),
+    evictIncompatibleConnectionsForKey: vi.fn().mockResolvedValue(undefined),
     getSession: h.legacyAcquire,
     getLegacySession: h.legacyAcquire,
     getCredentialAwareSession: h.acquire,

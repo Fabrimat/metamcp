@@ -48,8 +48,137 @@ describe("real pool rollout transition", () => {
     vi.mocked(connectMetaMcpClient).mockReset();
     await pool.ensureIdleSessions({ [params.uuid]: params });
     await pool.ensureIdleSessionForNewServer(params.uuid, params);
+    await pool.invalidateIdleSession(params.uuid, params);
     expect(connectMetaMcpClient).not.toHaveBeenCalled();
     expect(pool.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+    await pool.cleanupAll();
+  });
+
+  it("does not close another principal while a legacy operation transitions modes", async () => {
+    const pool = makePool();
+    const base = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+      forward_headers: { authorization: "forwarded" },
+    } as const;
+    const userA = { ...base, oauth_user_id: "user-a" } as ServerParameters;
+    const userB = { ...base, oauth_user_id: "user-b" } as ServerParameters;
+    const cleanupB = vi.fn().mockResolvedValue(undefined);
+    const clientB = {
+      client: {},
+      cleanup: cleanupB,
+    } as unknown as ConnectedClient;
+    const legacyA = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    prepare.mockImplementation(async ({ params: prepared }) => ({
+      params: prepared,
+    }));
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockResolvedValueOnce(clientB)
+      .mockResolvedValueOnce(legacyA);
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
+    await executeMcpOperation(
+      {
+        operation: "tools/call",
+        sessionId: "b",
+        serverUuid: base.uuid,
+        params: userB,
+        deadlineAt: Date.now() + 5_000,
+        retryOnTransportLoss: false,
+        attempt: async () => ({}),
+      },
+      { pool },
+    );
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "off";
+    await executeMcpOperation(
+      {
+        operation: "tools/call",
+        sessionId: "a",
+        serverUuid: base.uuid,
+        params: userA,
+        deadlineAt: Date.now() + 5_000,
+        retryOnTransportLoss: false,
+        attempt: async () => ({}),
+      },
+      { pool },
+    );
+    expect(cleanupB).not.toHaveBeenCalled();
+    await pool.cleanupAll();
+  });
+
+  it("does not close a same-mode legacy transport while a concurrent attempt is in flight", async () => {
+    const pool = makePool();
+    const params = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+      oauth_user_id: "user-1",
+      forward_headers: { authorization: "forwarded" },
+    } as ServerParameters;
+    const firstCleanup = vi.fn().mockResolvedValue(undefined);
+    const clients = [
+      { client: {}, cleanup: firstCleanup },
+      { client: {}, cleanup: vi.fn().mockResolvedValue(undefined) },
+    ] as unknown as ConnectedClient[];
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockResolvedValueOnce(clients[0])
+      .mockResolvedValueOnce(clients[1]);
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "off";
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = executeMcpOperation(
+      {
+        operation: "tools/call",
+        sessionId: "one",
+        serverUuid: params.uuid,
+        params,
+        deadlineAt: Date.now() + 5_000,
+        retryOnTransportLoss: false,
+        attempt: async () => {
+          await held;
+          return {};
+        },
+      },
+      { pool },
+    );
+    await vi.waitFor(() =>
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(1),
+    );
+    const second = executeMcpOperation(
+      {
+        operation: "tools/call",
+        sessionId: "two",
+        serverUuid: params.uuid,
+        params,
+        deadlineAt: Date.now() + 5_000,
+        retryOnTransportLoss: false,
+        attempt: async () => ({}),
+      },
+      { pool },
+    );
+    await vi.waitFor(() =>
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(2),
+    );
+    expect(firstCleanup).not.toHaveBeenCalled();
+    release();
+    await Promise.all([first, second]);
     await pool.cleanupAll();
   });
 

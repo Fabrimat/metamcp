@@ -286,6 +286,17 @@ export class McpServerPool {
     );
   }
 
+  async evictIncompatibleConnectionsForKey(
+    serverUuid: string,
+    oauthUserId: string | null | undefined,
+    desiredMode: "legacy" | "credential-aware",
+  ): Promise<void> {
+    await this.evictIncompatibleConnections(
+      connectionKey(serverUuid, oauthUserId),
+      desiredMode,
+    );
+  }
+
   async getLegacySession(
     sessionId: string,
     serverUuid: string,
@@ -1448,7 +1459,8 @@ export class McpServerPool {
 
         const cacheKey = connectionKey(serverUuid, params.oauth_user_id);
         this.serverParamsCache[cacheKey] = params;
-        await this.createIdleSession(serverUuid, params, namespaceUuid);
+        if (parseOAuthExecutorMode() !== "off")
+          await this.createIdleSession(serverUuid, params, namespaceUuid);
       });
     this.administrativeInvalidations.set(serverUuid, operation);
 

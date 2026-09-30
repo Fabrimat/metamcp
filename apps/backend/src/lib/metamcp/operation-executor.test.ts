@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   acquire: vi.fn(),
   legacyAcquire: vi.fn(),
   cleanupServer: vi.fn(),
+  evictIncompatible: vi.fn(),
   refresh: vi.fn(),
   markTerminal: vi.fn(),
   invalidate: vi.fn(),
@@ -24,6 +25,7 @@ vi.mock("./mcp-server-pool", () => ({
       _mode: string,
       task: () => Promise<unknown>,
     ) => task(),
+    evictIncompatibleConnectionsForKey: h.evictIncompatible,
     getCredentialAwareSession: h.acquire,
     getLegacySession: h.legacyAcquire,
     cleanupServerSessions: h.cleanupServer,
@@ -107,6 +109,7 @@ describe("pooled operation recovery", () => {
       cleanup: vi.fn(),
     }));
     h.cleanupServer.mockReset().mockResolvedValue(undefined);
+    h.evictIncompatible.mockReset().mockResolvedValue(undefined);
     h.refresh
       .mockReset()
       .mockResolvedValue({ kind: "refreshed", credential: credential(5) });
@@ -134,8 +137,12 @@ describe("pooled operation recovery", () => {
     await execute({ operation: "tools/call" });
     process.env.MCP_OAUTH_EXECUTOR_MODE = "list";
     await execute({ operation: "tools/call" });
-    expect(h.cleanupServer).toHaveBeenCalledWith("server");
-    expect(h.cleanupServer.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(h.evictIncompatible).toHaveBeenCalledWith(
+      "server",
+      "user",
+      "legacy",
+    );
+    expect(h.evictIncompatible.mock.invocationCallOrder[0]).toBeLessThan(
       h.legacyAcquire.mock.invocationCallOrder[0],
     );
   });
