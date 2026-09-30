@@ -165,6 +165,8 @@ export class OAuthRefreshCoordinator {
             credential,
             input.deadlineAt,
           );
+          if (this.poisonedClients.has(client))
+            return failure("temporary_upstream_failure");
           if (Date.now() >= input.deadlineAt) return failure("timeout");
           const clientInformation = credential.client_information;
           const clientId = clientInformation?.client_id;
@@ -185,6 +187,8 @@ export class OAuthRefreshCoordinator {
             deadlineAt: input.deadlineAt,
           });
         } catch (error) {
+          if (this.poisonedClients.has(client))
+            return failure("temporary_upstream_failure");
           if (error instanceof OAuthExecutionError) {
             if (
               (error.failureCode === "reauthorization_required" &&
@@ -208,6 +212,8 @@ export class OAuthRefreshCoordinator {
           }
           return failure("temporary_upstream_failure");
         }
+        if (this.poisonedClients.has(client))
+          return failure("temporary_upstream_failure");
         this.options.afterProviderResponse?.();
         return this.transaction(client, async () => {
           const updated = await this.repository.compareAndSetRefreshedTokens(
@@ -301,12 +307,26 @@ export class OAuthRefreshCoordinator {
     client: PoolClient,
     work: () => Promise<T>,
   ): Promise<T | TemporaryCredentialFailureResult> {
+    if (this.poisonedClients.has(client))
+      return failure("temporary_upstream_failure");
+    let commitUnconfirmed = false;
     try {
       await client.query("BEGIN");
+      if (this.poisonedClients.has(client))
+        throw new OAuthExecutionError("temporary_upstream_failure");
       const result = await work();
+      if (this.poisonedClients.has(client))
+        throw new OAuthExecutionError("temporary_upstream_failure");
+      // A rejected COMMIT does not prove the server rolled it back. Remember
+      // uncertainty until confirmation, independent of later cleanup success.
+      commitUnconfirmed = true;
       await client.query("COMMIT");
+      commitUnconfirmed = false;
+      if (this.poisonedClients.has(client))
+        throw new OAuthExecutionError("temporary_upstream_failure");
       return result;
     } catch {
+      if (commitUnconfirmed) this.poisonedClients.add(client);
       // Never return an uncertain transaction to the pool, even if a later
       // unlock happens to succeed. No invalidation follows an uncertain commit.
       try {
@@ -351,7 +371,10 @@ export class OAuthRefreshCoordinator {
     }
   }
 
-  private async connect(deadlineAt: number): Promise<PoolClient> {
+  private async connect(deadlineAt: number): Promise<{
+    client: PoolClient;
+    onError: () => void;
+  }> {
     const remaining = deadlineAt - Date.now();
     if (remaining <= 0) throw new OAuthExecutionError("timeout");
     let expired = false;
@@ -361,7 +384,14 @@ export class OAuthRefreshCoordinator {
         client.release(true);
         throw new OAuthExecutionError("timeout");
       }
-      return client;
+      // Pool's idle error listener is absent while checked out. Install ours
+      // before handing the client to any resolver, network call, or DB work.
+      // Do not retain or expose the raw connection error.
+      const onError = () => {
+        this.poisonedClients.add(client);
+      };
+      client.on("error", onError);
+      return { client, onError };
     });
     try {
       return await Promise.race([
@@ -388,8 +418,9 @@ export class OAuthRefreshCoordinator {
     ) => Promise<RefreshCredentialResult>,
   ): Promise<RefreshCredentialResult> {
     let client: PoolClient;
+    let onError: () => void;
     try {
-      client = await this.connect(deadlineAt);
+      ({ client, onError } = await this.connect(deadlineAt));
     } catch (error) {
       return failure(
         error instanceof OAuthExecutionError
@@ -407,6 +438,8 @@ export class OAuthRefreshCoordinator {
         // The repository key is composite. This first read determines only
         // lock identity; every decision uses the subsequent locked read.
         const initial = await this.repository.findCredential(key, executor);
+        if (this.poisonedClients.has(client))
+          return failure("temporary_upstream_failure");
         if (!initial) return { kind: "not_oauth" };
         uuid = initial.uuid;
         const remaining = Math.floor(deadlineAt - Date.now());
@@ -415,6 +448,8 @@ export class OAuthRefreshCoordinator {
           "SELECT set_config('statement_timeout', $1, false)",
           [String(remaining)],
         );
+        if (this.poisonedClients.has(client))
+          return failure("temporary_upstream_failure");
         await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [
           uuid,
         ]);
@@ -422,6 +457,8 @@ export class OAuthRefreshCoordinator {
         await client.query("RESET statement_timeout");
         if (Date.now() >= deadlineAt) return failure("timeout");
         canonical = await this.repository.findCredential(key, executor);
+        if (this.poisonedClients.has(client))
+          return failure("temporary_upstream_failure");
         if (!canonical) return { kind: "not_oauth" };
         if (canonical.uuid !== uuid) return failure("protocol_error");
       } catch (error) {
@@ -437,7 +474,10 @@ export class OAuthRefreshCoordinator {
             : "temporary_upstream_failure",
         );
       }
-      return await work(canonical, executor, client);
+      const result = await work(canonical, executor, client);
+      return this.poisonedClients.has(client)
+        ? failure("temporary_upstream_failure")
+        : result;
     } finally {
       if (acquired) {
         try {
@@ -450,7 +490,12 @@ export class OAuthRefreshCoordinator {
           destroy = true;
         }
       }
-      client.release(destroy || this.poisonedClients.has(client));
+      try {
+        client.release(destroy || this.poisonedClients.has(client));
+      } finally {
+        // Keep protection through release, then remove only our own listener.
+        client.removeListener("error", onError);
+      }
     }
   }
 }

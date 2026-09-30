@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+
 import type { Pool, PoolClient } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -53,7 +55,8 @@ function makeRefreshHarness() {
     rows: [{ unlocked: true }],
   }));
   const release = vi.fn();
-  const client = { query, release } as unknown as PoolClient;
+  const events = Object.assign(new EventEmitter(), { query, release });
+  const client = events as unknown as PoolClient;
   const pool = { connect: vi.fn(async () => client) };
   const repository = {
     findCredential: vi.fn<OAuthSessionsRepository["findCredential"]>(async () =>
@@ -103,6 +106,7 @@ function makeRefreshHarness() {
     pool,
     query,
     release,
+    events,
     run: (options = {}) =>
       coordinator.refresh({
         key,
@@ -489,6 +493,105 @@ describe("OAuthRefreshCoordinator decisions", () => {
     await expect(h.run()).resolves.toMatchObject({ kind: "temporary_failure" });
     expect(h.query.mock.calls.map(([sql]) => sql)).toContain("ROLLBACK");
     expect(h.invalidate).not.toHaveBeenCalled();
+    expect(h.release).toHaveBeenCalledExactlyOnceWith(true);
+    expect(h.release).not.toHaveBeenCalledWith(false);
+  });
+
+  it.each([200, 400])(
+    "contains a client error during suspended POST (%i) without persistence or listener leak",
+    async (status) => {
+      const h = makeRefreshHarness();
+      const entered = deferred();
+      const gate = deferred();
+      h.fetch.mockImplementation(async () => {
+        entered.resolve();
+        await gate.promise;
+        return status === 200
+          ? response({ access_token: "next", token_type: "Bearer" })
+          : response({ error: "invalid_grant" }, 400);
+      });
+      const pending = h.run();
+      await entered.promise;
+      let emittedError: unknown;
+      try {
+        h.events.emit("error", new Error("connection-secret-sentinel"));
+      } catch (error) {
+        emittedError = error;
+      } finally {
+        gate.resolve();
+      }
+      const result = await pending;
+      expect(emittedError).toBeUndefined();
+      expect(result).toMatchObject({
+        kind: "temporary_failure",
+        error: { failureCode: "temporary_upstream_failure" },
+      });
+      expect(JSON.stringify(result)).not.toContain(
+        "connection-secret-sentinel",
+      );
+      expect(h.repository.compareAndSetRefreshedTokens).not.toHaveBeenCalled();
+      expect(
+        h.repository.compareAndSetTerminalAuthorization,
+      ).not.toHaveBeenCalled();
+      expect(h.query.mock.calls.map(([sql]) => sql)).not.toContain("BEGIN");
+      expect(h.invalidate).not.toHaveBeenCalled();
+      expect(h.fetch).toHaveBeenCalledOnce();
+      expect(h.release).toHaveBeenCalledExactlyOnceWith(true);
+      expect(h.events.listenerCount("error")).toBe(0);
+    },
+  );
+
+  it("contains a client error during context resolution without sending a POST", async () => {
+    const h = makeRefreshHarness();
+    const entered = deferred();
+    const gate = deferred();
+    const coordinator = new OAuthRefreshCoordinator({
+      pool: h.pool as unknown as Pool,
+      repository: h.repository,
+      transportRegistry: h.registry,
+      fetchImpl: h.fetch,
+      resolveTokenContext: async () => {
+        entered.resolve();
+        await gate.promise;
+        return h.context;
+      },
+    });
+    const pending = coordinator.refresh({
+      key,
+      expectedGeneration: 3,
+      deadlineAt: Date.now() + 1000,
+      reason: "unauthorized",
+    });
+    await entered.promise;
+    let emittedError: unknown;
+    try {
+      h.events.emit("error", new Error("connection lost"));
+    } catch (error) {
+      emittedError = error;
+    } finally {
+      gate.resolve();
+    }
+    const result = await pending;
+    expect(emittedError).toBeUndefined();
+    expect(result).toMatchObject({ kind: "temporary_failure" });
+    expect(h.fetch).not.toHaveBeenCalled();
+    expect(h.repository.compareAndSetRefreshedTokens).not.toHaveBeenCalled();
+    expect(
+      h.repository.compareAndSetTerminalAuthorization,
+    ).not.toHaveBeenCalled();
+    expect(h.release).toHaveBeenCalledExactlyOnceWith(true);
+    expect(h.events.listenerCount("error")).toBe(0);
+  });
+
+  it("removes only its own error listener after each successful checkout", async () => {
+    const h = makeRefreshHarness();
+    const existing = vi.fn();
+    h.events.on("error", existing);
+    await h.run();
+    await h.run();
+    expect(h.events.listeners("error")).toEqual([existing]);
+    expect(h.release).toHaveBeenNthCalledWith(1, false);
+    expect(h.release).toHaveBeenNthCalledWith(2, false);
   });
 
   it("destroys a connection after rollback failure even if unlock succeeds", async () => {
