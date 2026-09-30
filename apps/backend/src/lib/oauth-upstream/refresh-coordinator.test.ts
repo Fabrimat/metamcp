@@ -594,6 +594,73 @@ describe("OAuthRefreshCoordinator decisions", () => {
     expect(h.release).toHaveBeenNthCalledWith(2, false);
   });
 
+  it("awaits all transport closes after a confirmed terminal COMMIT even if the connection then fails", async () => {
+    const h = makeRefreshHarness();
+    const gate = deferred();
+    const closes = [vi.fn(() => gate.promise), vi.fn(() => gate.promise)];
+    closes.forEach((close, index) =>
+      h.registry.register("credential-a", String(index), close),
+    );
+    let commitConfirmed = false;
+    h.query.mockImplementation((sql) => {
+      const completed = Promise.resolve({ rows: [{ unlocked: true }] });
+      if (sql === "COMMIT") {
+        // Register before the coordinator's await continuation: the server's
+        // COMMIT result is fulfilled before the connection error is delivered.
+        void completed.then(() => {
+          commitConfirmed = true;
+          h.events.emit("error", new Error("connection lost after commit"));
+        });
+      }
+      return completed;
+    });
+    h.fetch.mockResolvedValue(response({ error: "invalid_grant" }, 400));
+    let settled = false;
+    const pending = h.run().then((result) => {
+      settled = true;
+      return result;
+    });
+    try {
+      await vi.waitFor(() => expect(commitConfirmed).toBe(true));
+      await vi.waitFor(() => expect(h.invalidate).toHaveBeenCalledOnce());
+      expect(settled).toBe(false);
+      closes.forEach((close) => expect(close).toHaveBeenCalledOnce());
+      expect(h.release).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+    }
+    await expect(pending).resolves.toMatchObject({ kind: "terminal" });
+    expect(
+      h.repository.compareAndSetTerminalAuthorization,
+    ).toHaveBeenCalledOnce();
+    expect(h.fetch).toHaveBeenCalledOnce();
+    expect(h.query.mock.calls.map(([sql]) => sql)).not.toContain("ROLLBACK");
+    expect(h.release).toHaveBeenCalledExactlyOnceWith(true);
+    expect(h.events.listenerCount("error")).toBe(0);
+  });
+
+  it("preserves committed refresh success when the connection fails after COMMIT confirmation", async () => {
+    const h = makeRefreshHarness();
+    h.query.mockImplementation((sql) => {
+      const completed = Promise.resolve({ rows: [{ unlocked: true }] });
+      if (sql === "COMMIT")
+        void completed.then(() => {
+          h.events.emit("error", new Error("connection lost after commit"));
+        });
+      return completed;
+    });
+    await expect(h.run()).resolves.toMatchObject({
+      kind: "refreshed",
+      credential: { token_generation: 4 },
+    });
+    expect(h.repository.compareAndSetRefreshedTokens).toHaveBeenCalledOnce();
+    expect(h.fetch).toHaveBeenCalledOnce();
+    expect(h.query.mock.calls.map(([sql]) => sql)).not.toContain("ROLLBACK");
+    expect(h.invalidate).not.toHaveBeenCalled();
+    expect(h.release).toHaveBeenCalledExactlyOnceWith(true);
+    expect(h.events.listenerCount("error")).toBe(0);
+  });
+
   it("destroys a connection after rollback failure even if unlock succeeds", async () => {
     const h = makeRefreshHarness();
     h.query.mockImplementation(async (sql) => {

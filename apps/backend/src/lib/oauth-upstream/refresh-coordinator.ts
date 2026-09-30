@@ -322,8 +322,8 @@ export class OAuthRefreshCoordinator {
       commitUnconfirmed = true;
       await client.query("COMMIT");
       commitUnconfirmed = false;
-      if (this.poisonedClients.has(client))
-        throw new OAuthExecutionError("temporary_upstream_failure");
+      // Confirmation makes this result durable. A subsequent connection error
+      // affects disposal only; terminal transport invalidation must still run.
       return result;
     } catch {
       if (commitUnconfirmed) this.poisonedClients.add(client);
@@ -474,10 +474,9 @@ export class OAuthRefreshCoordinator {
             : "temporary_upstream_failure",
         );
       }
-      const result = await work(canonical, executor, client);
-      return this.poisonedClients.has(client)
-        ? failure("temporary_upstream_failure")
-        : result;
+      // Work fences poisoned clients before persistence. Preserve a confirmed
+      // result, including its awaited terminal closes, through later errors.
+      return await work(canonical, executor, client);
     } finally {
       if (acquired) {
         try {
