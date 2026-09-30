@@ -40,15 +40,24 @@ describe("OAuth executor production coverage", () => {
   });
 
   it("contains no direct legacy pool acquisition outside the rollout fallback", async () => {
-    const guardedFiles = [
-      "src/lib/metamcp/metamcp-proxy.ts",
-      "src/routers/public-metamcp/openapi/handlers.ts",
-      "src/routers/mcp-proxy/direct-http.ts",
-    ];
-    const source = (
-      await Promise.all(guardedFiles.map((file) => readFile(file, "utf8")))
-    ).join("\n");
+    const files = await productionTypeScriptFiles("src");
+    const localSessionLookups = new Set([
+      "src/routers/public-metamcp/sse.ts",
+      "src/routers/public-metamcp/streamable-http.ts",
+    ]);
+    const violations: string[] = [];
 
-    expect(source).not.toMatch(/\.getSession\(/);
+    for (const file of files) {
+      const normalized = file.replaceAll("\\", "/");
+      let source = await readFile(file, "utf8");
+      if (localSessionLookups.has(normalized))
+        source = source.replaceAll(/sessionManager\.getSession\(/g, "");
+      if (/\.getSession\(/.test(source)) violations.push(normalized);
+    }
+
+    expect(
+      violations,
+      `Direct getSession() bypasses found outside the SessionLifetimeManager allowlist:\n${violations.join("\n")}`,
+    ).toEqual([]);
   });
 });

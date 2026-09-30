@@ -43,7 +43,7 @@
 ## Rulings
 
 - Ruling: retain `getLegacySession` and its pool mode fencing while rollout flags exist; remove only direct legacy acquisition and duplicated OAuth recovery. This follows the Task 9 rollback contract — cost if wrong: the temporary legacy API remains until rollout flags can be retired in a later migration.
-- Ruling: scope the explicit `getSession()` source guard to upstream MetaMCP/OpenAPI/direct-proxy entry points, because public SSE/Streamable HTTP routers legitimately call `SessionLifetimeManager.getSession()` for local transport lookup — cost if wrong: a future upstream caller outside the guarded inventory must still be caught by the broader `.client.request/.ping` guard or added to this explicit list.
+- Ruling: scan the complete production TypeScript inventory for `.getSession()` and normalize only the exact `sessionManager.getSession()` calls in the two public SSE/Streamable HTTP routers. The pool implementation remains available, and `getLegacySession()` remains limited to the rollout fallback — cost if wrong: renaming the local session manager requires an explicit allowlist review rather than silently broadening the exception.
 - Ruling: keep a deadline-only wrapper around standalone connection initialization after deleting its OAuth recovery cascade. This preserves bounded cancellation without allowing connection creation to classify or refresh authentication — cost if wrong: callers using raw pool acquisition receive the first structured 401 and must move under the executor rather than self-heal locally.
 - Ruling: map manual coordinator `already_current` to success because another lock holder has already committed a newer canonical generation; terminal and temporary outcomes retain their typed local errors — cost if wrong: a concurrent manual refresh can report success without being the writer, while still reflecting the authoritative advanced credential.
 
@@ -51,3 +51,33 @@
 
 - Parent/reviewer must run the migration verifier and `refresh-coordinator.integration.test.ts` against a disposable PostgreSQL instance before deployment.
 - Parent owns the staged Mimir soak; this implementation phase performed no deploy, push, or SSH operation.
+
+---
+
+## Fix round 1 (complete inventory and public mutation matrix)
+
+### Result
+
+- Message: `test(oauth): enforce complete executor coverage`
+- Push/deploy/SSH: not performed.
+- The deferred Task 7 finding about an incomplete `getSession()` guard is closed.
+
+### TDD RED / GREEN
+
+- RED: after expanding the guard to the complete `productionTypeScriptFiles("src")` inventory, a temporary production mutation containing `pool.getSession()` failed with a diagnostic naming `src/lib/metamcp/oauth-executor-coverage-fixture.ts`.
+- GREEN: after removing the mutation, the complete inventory passed. Only exact `sessionManager.getSession()` calls in `public-metamcp/sse.ts` and `public-metamcp/streamable-http.ts` are normalized; every other `.getSession()` call is reported by file.
+- Public manual-refresh coverage now exercises `refreshed`, `already_current`, `terminal`, `not_oauth`, `temporary_failure` with safe HTTP status 503, and absent credential without coordinator invocation.
+
+### Verification
+
+- Focused coverage + complete OAuth tRPC suites: PASS, 2 files and 93/93 tests.
+- Full backend suite: PASS, 32 files and 694/694 tests; 3 PostgreSQL-gated integration tests skipped.
+- Changed-file ESLint: PASS, 0 warnings.
+- Direct backend TypeScript check: PASS.
+- Workspace `corepack pnpm check-types`: PASS, 2/2 configured tasks.
+- `git diff --check`: PASS.
+- PostgreSQL disposable checks remain `BLOCKED_BY_ENVIRONMENT` and were not run against any persistent database.
+
+### Ruling
+
+- Ruling: use a per-file violation list over the full recursive inventory and a two-file exact-call allowlist, rather than a hard-coded list of upstream entry points. This makes new production files fail closed while preserving demonstrated local session lookups — cost if wrong: a new legitimate `SessionLifetimeManager` consumer must be reviewed and explicitly allowlisted.

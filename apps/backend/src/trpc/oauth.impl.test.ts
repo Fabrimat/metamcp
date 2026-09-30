@@ -1569,63 +1569,88 @@ describe("oauthImplementations.refreshToken", () => {
     });
   });
 
-  it("routes the public manual refresh mutation through the coordinator", async () => {
-    const { oauthImplementations, findCredential, findServerByUuid } =
-      await loadModule();
-
-    findServerByUuid.mockResolvedValue(
-      ownedServer(SERVER_UUID, "https://example.com/mcp"),
-    );
-    findCredential.mockResolvedValue({
-      uuid: "00000000-0000-4000-8000-000000000001",
-      mcp_server_uuid: SERVER_UUID,
-      user_id: USER_ID,
-      token_generation: 7,
-    });
-
-    const result = await oauthImplementations.refreshToken(
-      { mcp_server_uuid: SERVER_UUID },
-      USER_ID,
-    );
-
-    expect(result.success).toBe(true);
-    expect(coordinatorRefresh).toHaveBeenCalledWith({
-      key: { mcp_server_uuid: SERVER_UUID, user_id: USER_ID },
-      expectedGeneration: 7,
-      deadlineAt: expect.any(Number),
-      reason: "manual",
-    });
-  });
-
-  it("returns reauthorization_required for a terminal manual refresh", async () => {
-    const { oauthImplementations, findCredential, findServerByUuid } =
-      await loadModule();
-    findServerByUuid.mockResolvedValue(
-      ownedServer(SERVER_UUID, "https://example.com/mcp"),
-    );
-    const credential = {
-      uuid: "00000000-0000-4000-8000-000000000001",
-      mcp_server_uuid: SERVER_UUID,
-      user_id: USER_ID,
-      token_generation: 7,
-    };
-    findCredential.mockResolvedValue(credential);
-    coordinatorRefresh.mockResolvedValue({
-      kind: "terminal",
-      credential,
-      error: {
-        failureCode: "reauthorization_required",
-        message: "OAuth authorization is required.",
-        diagnostic: {},
+  it.each([
+    ["refreshed", { kind: "refreshed" }, { success: true }],
+    ["already_current", { kind: "already_current" }, { success: true }],
+    [
+      "terminal",
+      {
+        kind: "terminal",
+        error: {
+          failureCode: "reauthorization_required",
+          message: "OAuth authorization is required.",
+          diagnostic: {},
+        },
       },
-    });
+      { success: false, error: "reauthorization_required" },
+    ],
+    [
+      "not_oauth",
+      { kind: "not_oauth" },
+      { success: false, error: "session_not_found" },
+    ],
+    [
+      "temporary_failure",
+      {
+        kind: "temporary_failure",
+        error: {
+          failureCode: "temporary_upstream_failure",
+          message: "The upstream service is temporarily unavailable.",
+          diagnostic: { httpStatus: 503 },
+        },
+      },
+      {
+        success: false,
+        error: "temporary_upstream_failure",
+        upstream_status: 503,
+      },
+    ],
+  ] as const)(
+    "maps public manual refresh outcome %s",
+    async (_name, outcome, expected) => {
+      const { oauthImplementations, findCredential, findServerByUuid } =
+        await loadModule();
+      findServerByUuid.mockResolvedValue(
+        ownedServer(SERVER_UUID, "https://example.com/mcp"),
+      );
+      const credential = {
+        uuid: "00000000-0000-4000-8000-000000000001",
+        mcp_server_uuid: SERVER_UUID,
+        user_id: USER_ID,
+        token_generation: 7,
+      };
+      findCredential.mockResolvedValue(credential);
+      coordinatorRefresh.mockResolvedValue({ ...outcome, credential });
 
-    const result = await oauthImplementations.refreshToken(
-      { mcp_server_uuid: SERVER_UUID },
-      USER_ID,
+      const result = await oauthImplementations.refreshToken(
+        { mcp_server_uuid: SERVER_UUID },
+        USER_ID,
+      );
+      expect(result).toMatchObject(expected);
+      expect(coordinatorRefresh).toHaveBeenCalledExactlyOnceWith({
+        key: { mcp_server_uuid: SERVER_UUID, user_id: USER_ID },
+        expectedGeneration: 7,
+        deadlineAt: expect.any(Number),
+        reason: "manual",
+      });
+    },
+  );
+
+  it("returns session_not_found without coordinating when the credential is absent", async () => {
+    const { oauthImplementations, findCredential, findServerByUuid } =
+      await loadModule();
+    findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://example.com/mcp"),
     );
-    expect(result.success).toBe(false);
-    if (!result.success) expect(result.error).toBe("reauthorization_required");
+    findCredential.mockResolvedValue(undefined);
+
+    await expect(
+      oauthImplementations.refreshToken(
+        { mcp_server_uuid: SERVER_UUID },
+        USER_ID,
+      ),
+    ).resolves.toMatchObject({ success: false, error: "session_not_found" });
+    expect(coordinatorRefresh).not.toHaveBeenCalled();
   });
 });
 
