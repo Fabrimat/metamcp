@@ -3,6 +3,11 @@ import { isJSONRPCRequest } from "@modelcontextprotocol/sdk/types.js";
 
 import logger from "@/utils/logger";
 
+import {
+  FIXED_OAUTH_MESSAGES,
+  OAuthExecutionError,
+} from "./oauth-upstream/oauth-errors";
+
 function onClientError(error: Error) {
   // Don't log "Not connected" errors as they're expected when connections close
   if (error?.message && error.message.includes("Not connected")) {
@@ -105,13 +110,17 @@ export default function mcpProxy({
 
       // Send error response back to client if it was a request (has id) and connection is still open
       if (isJSONRPCRequest(message) && !transportToClientClosed) {
+        const code =
+          error instanceof OAuthExecutionError
+            ? error.failureCode
+            : "protocol_error";
         const errorResponse = {
           jsonrpc: "2.0" as const,
           id: message.id,
           error: {
             code: -32001,
-            message: error.message,
-            data: error,
+            message: FIXED_OAUTH_MESSAGES[code],
+            data: { code },
           },
         };
 

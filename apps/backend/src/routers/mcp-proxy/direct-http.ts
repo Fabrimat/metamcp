@@ -1,18 +1,22 @@
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type {
-  FetchLike,
-  Transport,
-} from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { ServerParameters } from "@repo/zod-types";
 import type { Request } from "express";
 import { z } from "zod";
 
-import {
-  mcpServersRepository,
-  oauthSessionsRepository,
-} from "../../db/repositories";
+import { mcpServersRepository } from "../../db/repositories";
 import { transformDockerUrl } from "../../lib/metamcp/client";
-import { tryRefreshUpstreamTokens } from "../../lib/oauth-upstream/refresh-on-401";
+import { CredentialManager } from "../../lib/oauth-upstream/credential-manager";
+import { credentialTransportRegistry } from "../../lib/oauth-upstream/credential-transport-registry";
+import { OAuthExecutionError } from "../../lib/oauth-upstream/oauth-errors";
+import { OAuthUpstreamClientProvider } from "../../lib/oauth-upstream/provider";
+import { OAuthRefreshCoordinator } from "../../lib/oauth-upstream/refresh-coordinator";
+import { resolveOAuthTokenContext } from "../../lib/oauth-upstream/token-exchange";
+import {
+  createAuthenticatedFetch,
+  CredentialAwareHttpTransport,
+} from "./credential-aware-http-transport";
 
 export async function createDirectHttpTransport(
   req: Request,
@@ -33,54 +37,78 @@ export async function createDirectHttpTransport(
   if (server.error_status === "ERROR")
     throw new Error("MCP server is in error state");
   const url = new URL(transformDockerUrl(server.url));
-  const refreshParams = {
+  const serverUrl = server.url;
+  const params: ServerParameters = {
     uuid,
     name: server.name,
+    description: server.description ?? "",
+    type: server.type as "SSE" | "STREAMABLE_HTTP",
+    status: "active",
+    stderr: "ignore",
+    created_at: String(server.created_at),
     url: server.url,
     oauth_user_id: userId,
+    bearerToken: server.bearerToken,
   };
-  const authenticatedFetch: FetchLike = async (input, init) => {
-    // SDK endpoints must stay on the configured resource origin. No browser
-    // URL, auth header, token endpoint, or OAuth credential is authoritative.
-    const target = new URL(
-      input instanceof globalThis.Request ? input.url : String(input),
-    );
-    if (target.origin !== url.origin)
-      throw new Error("Unexpected upstream origin");
-    let tokens = (
-      await oauthSessionsRepository.findByMcpServerAndUser(uuid, userId)
-    )?.tokens;
-    let refreshUsed = false;
-    if (
-      tokens?.refresh_token &&
-      typeof tokens.expires_at === "number" &&
-      tokens.expires_at <= Date.now() + 60000
-    ) {
-      refreshUsed = true;
-      const refreshed = await tryRefreshUpstreamTokens(refreshParams);
-      if (refreshed.status === "refreshed") tokens = refreshed.tokens;
-    }
-    const send = () => {
-      const headers = new Headers(init?.headers);
-      for (const [name, value] of Object.entries(server.headers ?? {}))
-        headers.set(name, value);
-      const token = tokens?.access_token || server.bearerToken;
-      if (token) headers.set("Authorization", `Bearer ${token}`);
-      return fetch(input, { ...init, headers });
-    };
-    const response = await send();
-    if (response.status !== 401 || refreshUsed || !tokens?.refresh_token)
-      return response;
-    const refreshed = await tryRefreshUpstreamTokens(refreshParams);
-    if (refreshed.status !== "refreshed" || !refreshed.tokens) return response;
-    await response.body?.cancel();
-    tokens = refreshed.tokens;
-    return send();
-  };
-  const transport =
-    server.type === "SSE"
-      ? new SSEClientTransport(url, { fetch: authenticatedFetch })
-      : new StreamableHTTPClientTransport(url, { fetch: authenticatedFetch });
+  const coordinator = new OAuthRefreshCoordinator({
+    resolveTokenContext: async (credential) =>
+      resolveOAuthTokenContext({
+        serverUrl,
+        clientInformation: credential.client_information,
+        discoveryState: credential.discovery_state,
+        provider: new OAuthUpstreamClientProvider({
+          mcpServerUuid: uuid,
+          userId,
+          serverUrl,
+          redirectUriOverride: server.redirect_uri,
+        }),
+      }),
+  });
+  const transport = new CredentialAwareHttpTransport(
+    {
+      params,
+      mcpServerUuid: uuid,
+      userId,
+      refreshWindowMs: 60_000,
+      // Inspector sessions may live for hours; each preparation/refresh gets
+      // a fresh bounded budget instead of inheriting the connection's age.
+      get deadlineAt() {
+        return Date.now() + 30_000;
+      },
+    },
+    new CredentialManager({ refreshCoordinator: coordinator }),
+    coordinator,
+    credentialTransportRegistry,
+    async (prepared) => {
+      const authenticatedFetch = createAuthenticatedFetch(
+        url,
+        prepared,
+        server.headers ?? {},
+      );
+      return server.type === "SSE"
+        ? new SSEClientTransport(url, {
+            fetch: authenticatedFetch,
+            eventSourceInit: {
+              fetch: async (input, init) => {
+                try {
+                  return await authenticatedFetch(input, init);
+                } catch (error) {
+                  // EventSource drops structured fields on rejected fetches.
+                  // Preserve only the safe status; the original body has already
+                  // been cancelled by our credential boundary.
+                  if (
+                    error instanceof OAuthExecutionError &&
+                    error.diagnostic.httpStatus === 401
+                  )
+                    return new Response(null, { status: 401 });
+                  throw error;
+                }
+              },
+            },
+          })
+        : new StreamableHTTPClientTransport(url, { fetch: authenticatedFetch });
+    },
+  );
   try {
     await transport.start();
     return transport;

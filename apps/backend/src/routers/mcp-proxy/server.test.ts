@@ -1,14 +1,27 @@
+import { EventEmitter } from "node:events";
+
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { Request } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../db/index", () => ({ db: {}, pool: {} }));
-vi.mock("../../db/repositories", () => ({
-  mcpServersRepository: { findByUuid: vi.fn(), findAll: vi.fn() },
-  oauthSessionsRepository: {
+const { sessions, connect } = vi.hoisted(() => ({
+  connect: vi.fn(),
+  sessions: {
     findByMcpServerAndUser: vi.fn(),
+    findCredential: vi.fn(),
+    compareAndSetRefreshedTokens: vi.fn(),
+    compareAndSetTerminalAuthorization: vi.fn(),
     upsert: vi.fn(),
     compareAndSetExpectedState: vi.fn(),
   },
+}));
+vi.mock("../../db/index", () => ({ db: {}, pool: { connect } }));
+vi.mock("../../db/repositories/oauth-sessions.repo", () => ({
+  oauthSessionsRepository: sessions,
+}));
+vi.mock("../../db/repositories", () => ({
+  mcpServersRepository: { findByUuid: vi.fn(), findAll: vi.fn() },
+  oauthSessionsRepository: sessions,
 }));
 vi.mock("../../middleware/better-auth-mcp.middleware", () => ({
   betterAuthMcpMiddleware: vi.fn(),
@@ -22,6 +35,8 @@ import {
   mcpServersRepository,
   oauthSessionsRepository,
 } from "../../db/repositories";
+import mcpProxy from "../../lib/mcp-proxy";
+import { OAuthExecutionError } from "../../lib/oauth-upstream/oauth-errors";
 import { oauthImplementations } from "../../trpc/oauth.impl";
 import { createTransport } from "./server";
 
@@ -30,6 +45,12 @@ const uuid = "00000000-0000-4000-8000-000000000003";
 describe("direct Inspector proxy persisted OAuth", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    connect.mockImplementation(async () =>
+      Object.assign(new EventEmitter(), {
+        query: vi.fn(async () => ({ rows: [{ unlocked: true }] })),
+        release: vi.fn(),
+      }),
+    );
     process.env.APP_URL = "https://metamcp.example";
   });
   afterEach(() => vi.restoreAllMocks());
@@ -47,6 +68,11 @@ describe("direct Inspector proxy persisted OAuth", () => {
         redirect_uri: null,
       };
       const session: Record<string, unknown> = {
+        uuid: "credential-a",
+        mcp_server_uuid: uuid,
+        user_id: "user-a",
+        authorization_state: "AUTHORIZED",
+        token_generation: 4,
         client_information: {
           client_id: "manual",
           authorization_endpoint: "https://as.example/authorize",
@@ -69,6 +95,18 @@ describe("direct Inspector proxy persisted OAuth", () => {
             : {
                 tokens: { access_token: "OTHER_USER", token_type: "Bearer" },
               }) as never,
+      );
+      sessions.findCredential.mockImplementation(async (key) => {
+        expect(key).toEqual({ mcp_server_uuid: uuid, user_id: "user-a" });
+        return { ...session };
+      });
+      sessions.compareAndSetRefreshedTokens.mockImplementation(
+        async (input) => {
+          expect(input.observedGeneration).toBe(session.token_generation);
+          session.tokens = input.tokens;
+          session.token_generation = Number(session.token_generation) + 1;
+          return { ...session };
+        },
       );
       vi.mocked(oauthSessionsRepository.upsert).mockImplementation(
         async (input) => {
@@ -194,6 +232,152 @@ describe("direct Inspector proxy persisted OAuth", () => {
       expect(
         oauthSessionsRepository.findByMcpServerAndUser,
       ).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "handles blank SSE startup 401, repeated=%s, without exposing provider text",
+    async (repeated) => {
+      vi.mocked(mcpServersRepository.findByUuid).mockResolvedValue({
+        uuid,
+        name: "server",
+        type: "SSE",
+        user_id: "user-a",
+        url: "https://mcp.example/mcp",
+        headers: {},
+      } as never);
+      let canonical = {
+        uuid: "credential-start",
+        mcp_server_uuid: uuid,
+        user_id: "user-a",
+        authorization_state: "AUTHORIZED",
+        token_generation: 4,
+        tokens: {
+          access_token: "first",
+          refresh_token: "refresh",
+          token_type: "Bearer",
+        },
+        client_information: {
+          client_id: "client",
+          token_endpoint: "https://as.example/token",
+        },
+      };
+      sessions.findCredential.mockImplementation(async () => canonical);
+      sessions.compareAndSetRefreshedTokens.mockImplementation(
+        async (input) => {
+          canonical = {
+            ...canonical,
+            token_generation: 5,
+            tokens: input.tokens,
+          };
+          return canonical;
+        },
+      );
+      sessions.compareAndSetTerminalAuthorization.mockImplementation(
+        async () => ({
+          ...canonical,
+          token_generation: 6,
+          authorization_state: "REAUTHORIZATION_REQUIRED",
+          tokens: null,
+        }),
+      );
+      const observed: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        if (String(url).includes(".well-known"))
+          return new Response(null, { status: 404 });
+        if (String(url) === "https://as.example/token")
+          return Response.json({
+            access_token: "second",
+            token_type: "Bearer",
+          });
+        observed.push(
+          new Headers(init?.headers).get("authorization") ?? "missing",
+        );
+        if (observed.length === 1 || repeated)
+          return new Response(null, { status: 401 });
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  "event: endpoint\ndata: /messages\n\n",
+                ),
+              );
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      });
+      const pendingTransport = createTransport({
+        user: { id: "user-a" },
+        query: { transportType: "SSE", mcp_server_uuid: uuid },
+      } as unknown as Request);
+      if (repeated) {
+        await expect(pendingTransport).rejects.toMatchObject({
+          diagnostic: { httpStatus: 401 },
+        });
+        expect(
+          sessions.compareAndSetTerminalAuthorization,
+        ).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            observedGeneration: 5,
+            state: "REAUTHORIZATION_REQUIRED",
+          }),
+          expect.anything(),
+        );
+        expect(observed).toEqual(["Bearer first", "Bearer second"]);
+        return;
+      }
+      const transport = await pendingTransport;
+      try {
+        expect(observed).toEqual(["Bearer first", "Bearer second"]);
+      } finally {
+        await transport.close();
+      }
+    },
+  );
+});
+
+describe("proxy error boundary", () => {
+  it.each([
+    new Error("ACCESS_TOKEN upstream body"),
+    new OAuthExecutionError("reauthorization_required"),
+  ])(
+    "returns only fixed local errors for failed arbitrary requests",
+    async (error) => {
+      const client: Transport = {
+        start: vi.fn(),
+        close: vi.fn(),
+        send: vi.fn().mockResolvedValue(undefined),
+      };
+      const server: Transport = {
+        start: vi.fn(),
+        close: vi.fn(),
+        send: vi.fn().mockRejectedValue(error),
+      };
+      mcpProxy({ transportToClient: client, transportToServer: server });
+      client.onmessage?.({ jsonrpc: "2.0", id: 1, method: "vendor/future" });
+      await vi.waitFor(() => expect(client.send).toHaveBeenCalled());
+      expect(client.send).toHaveBeenCalledWith({
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: -32001,
+          message:
+            error instanceof OAuthExecutionError
+              ? "Authorization must be renewed."
+              : "The upstream service returned an invalid protocol response.",
+          data: {
+            code:
+              error instanceof OAuthExecutionError
+                ? "reauthorization_required"
+                : "protocol_error",
+          },
+        },
+      });
+      expect(JSON.stringify(vi.mocked(client.send).mock.calls)).not.toContain(
+        "ACCESS_TOKEN",
+      );
     },
   );
 });
