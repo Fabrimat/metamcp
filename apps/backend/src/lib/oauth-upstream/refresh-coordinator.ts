@@ -272,7 +272,10 @@ export class OAuthRefreshCoordinator {
             {
               credentialUuid: observed.uuid,
               observedGeneration: input.observedGeneration,
-              state: "REAUTHORIZATION_REQUIRED",
+              state:
+                input.reason === "revoked"
+                  ? "REVOKED"
+                  : "REAUTHORIZATION_REQUIRED",
             },
             executor,
           );

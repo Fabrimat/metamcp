@@ -8,7 +8,10 @@ import {
   type PreparedCredential,
 } from "../oauth-upstream/credential-manager";
 import { credentialTransportRegistry } from "../oauth-upstream/credential-transport-registry";
-import { parseOAuthRefreshSafetyWindowMs } from "../oauth-upstream/executor-flags";
+import {
+  parseOAuthExecutorMode,
+  parseOAuthRefreshSafetyWindowMs,
+} from "../oauth-upstream/executor-flags";
 import { OAuthExecutionError } from "../oauth-upstream/oauth-errors";
 import {
   ConnectedClient,
@@ -270,11 +273,25 @@ export class McpServerPool {
     );
   }
 
+  async withConnectionModeLease<T>(
+    serverUuid: string,
+    oauthUserId: string | null | undefined,
+    mode: "legacy" | "credential-aware",
+    task: () => Promise<T>,
+  ): Promise<T> {
+    return this.withConnectionKeyMode(
+      connectionKey(serverUuid, oauthUserId),
+      mode,
+      task,
+    );
+  }
+
   async getLegacySession(
     sessionId: string,
     serverUuid: string,
     params: ServerParameters,
     namespaceUuid?: string,
+    leaseHeld = false,
   ): Promise<ConnectedClient | undefined> {
     return this.getCredentialAwareSession(
       sessionId,
@@ -284,6 +301,7 @@ export class McpServerPool {
       Date.now() + 30_000,
       undefined,
       true,
+      leaseHeld,
     );
   }
 
@@ -847,8 +865,13 @@ export class McpServerPool {
     serverUuid: string,
     params: ServerParameters,
     namespaceUuid?: string,
+    leaseHeld = false,
   ): Promise<void> {
     const cacheKey = connectionKey(serverUuid, params.oauth_user_id);
+    if (!leaseHeld)
+      return this.withConnectionKeyMode(cacheKey, "credential-aware", () =>
+        this.createIdleSession(serverUuid, params, namespaceUuid, true),
+      );
     // Don't create if we already have an idle session or are already creating one.
     // Both checks are synchronous (before any await) so they act as a pre-await
     // mutex, matching the pattern used by createIdleSessionAsync.
@@ -1024,6 +1047,7 @@ export class McpServerPool {
     serverParams: Record<string, ServerParameters>,
     namespaceUuid?: string,
   ): Promise<void> {
+    if (parseOAuthExecutorMode() === "off") return;
     const promises = Object.entries(serverParams).map(
       async ([uuid, params]) => {
         const cacheKey = connectionKey(uuid, params.oauth_user_id);
@@ -1498,6 +1522,7 @@ export class McpServerPool {
 
     // Update server params cache
     this.serverParamsCache[cacheKey] = params;
+    if (parseOAuthExecutorMode() === "off") return;
 
     // Only create if we don't already have one
     if (

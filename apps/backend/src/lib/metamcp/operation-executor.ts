@@ -246,58 +246,69 @@ export async function executeMcpOperation<T>(
     parseOAuthExecutorMode(),
     input.operation,
   );
-  if (!executorEnabled) {
-    await pool.cleanupServerSessions?.(input.serverUuid);
-    const legacy = await pool.getLegacySession(
-      input.sessionId,
-      input.serverUuid,
-      input.params,
-      input.namespaceUuid,
-    );
-    if (!legacy) throw new OAuthExecutionError("temporary_upstream_failure");
-    return input.attempt(legacy);
-  }
-  const context: OperationRecoveryContext = {
-    deadlineAt: input.deadlineAt,
-    healthCheck: options.healthCheck,
-  };
-  let connected: ConnectedClient | undefined;
-  return executeWithOAuthRecovery({
-    params: input.params,
-    context,
-    retryOnTransportLoss: input.retryOnTransportLoss,
-    invalidateOlder: async (generation) => {
-      if (input.params.oauth_user_id)
-        await pool.invalidateCredentialConnections(
+  return pool.withConnectionModeLease(
+    input.serverUuid,
+    input.params.oauth_user_id,
+    executorEnabled ? "credential-aware" : "legacy",
+    async () => {
+      if (!executorEnabled) {
+        await pool.cleanupServerSessions?.(input.serverUuid);
+        const legacy = await pool.getLegacySession(
+          input.sessionId,
           input.serverUuid,
-          input.params.oauth_user_id,
-          generation,
+          input.params,
+          input.namespaceUuid,
+          true,
         );
-    },
-    discardTransport: async () => {
-      if (connected) await pool.discardConnection(connected);
-    },
-    attempt: async () => {
-      const previous = connected;
-      connected = await pool.getCredentialAwareSession(
-        input.sessionId,
-        input.serverUuid,
-        input.params,
-        input.namespaceUuid,
-        input.deadlineAt,
-        context,
-      );
-      if (context.cancelled) {
-        await connected?.cleanup();
-        throw new OAuthExecutionError("timeout");
+        if (!legacy)
+          throw new OAuthExecutionError("temporary_upstream_failure");
+        return input.attempt(legacy);
       }
-      if (!connected)
-        throw new OAuthExecutionError("temporary_upstream_failure");
-      context.observed = connected;
-      const current = connected;
-      context.cancel = () => pool.discardConnection(current);
-      if (connected !== previous) input.onFreshSession?.(connected);
-      return input.attempt(connected);
+      const context: OperationRecoveryContext = {
+        deadlineAt: input.deadlineAt,
+        healthCheck: options.healthCheck,
+      };
+      let connected: ConnectedClient | undefined;
+      return executeWithOAuthRecovery({
+        params: input.params,
+        context,
+        retryOnTransportLoss: input.retryOnTransportLoss,
+        invalidateOlder: async (generation) => {
+          if (input.params.oauth_user_id)
+            await pool.invalidateCredentialConnections(
+              input.serverUuid,
+              input.params.oauth_user_id,
+              generation,
+            );
+        },
+        discardTransport: async () => {
+          if (connected) await pool.discardConnection(connected);
+        },
+        attempt: async () => {
+          const previous = connected;
+          connected = await pool.getCredentialAwareSession(
+            input.sessionId,
+            input.serverUuid,
+            input.params,
+            input.namespaceUuid,
+            input.deadlineAt,
+            context,
+            false,
+            true,
+          );
+          if (context.cancelled) {
+            await connected?.cleanup();
+            throw new OAuthExecutionError("timeout");
+          }
+          if (!connected)
+            throw new OAuthExecutionError("temporary_upstream_failure");
+          context.observed = connected;
+          const current = connected;
+          context.cancel = () => pool.discardConnection(current);
+          if (connected !== previous) input.onFreshSession?.(connected);
+          return input.attempt(connected);
+        },
+      });
     },
-  });
+  );
 }

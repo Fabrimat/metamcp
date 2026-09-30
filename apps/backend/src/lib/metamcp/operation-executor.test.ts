@@ -18,6 +18,12 @@ const h = vi.hoisted(() => ({
 }));
 vi.mock("./mcp-server-pool", () => ({
   mcpServerPool: {
+    withConnectionModeLease: async (
+      _server: string,
+      _user: string,
+      _mode: string,
+      task: () => Promise<unknown>,
+    ) => task(),
     getCredentialAwareSession: h.acquire,
     getLegacySession: h.legacyAcquire,
     cleanupServerSessions: h.cleanupServer,

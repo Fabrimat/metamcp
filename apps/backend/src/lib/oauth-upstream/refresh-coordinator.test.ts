@@ -271,6 +271,27 @@ describe("OAuthRefreshCoordinator decisions", () => {
     expect(close).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["revoked", "REVOKED"],
+    ["invalid_grant", "REAUTHORIZATION_REQUIRED"],
+    ["missing_client_auth", "REAUTHORIZATION_REQUIRED"],
+    ["second_unauthorized", "REAUTHORIZATION_REQUIRED"],
+  ] as const)("persists %s as %s", async (reason, state) => {
+    const h = makeRefreshHarness();
+    await h.coordinator.markTerminal({
+      key,
+      observedGeneration: 3,
+      deadlineAt: Date.now() + 1_000,
+      reason,
+    });
+    expect(
+      h.repository.compareAndSetTerminalAuthorization,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({ state }),
+      expect.anything(),
+    );
+  });
+
   it("never posts for terminal canonical state even with an older observed generation", async () => {
     const h = makeRefreshHarness();
     h.repository.findCredential.mockResolvedValue(

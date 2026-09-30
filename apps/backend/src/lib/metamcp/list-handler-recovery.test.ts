@@ -32,6 +32,12 @@ vi.mock("./operation-executor", async (original) => {
 });
 vi.mock("./mcp-server-pool", () => ({
   mcpServerPool: {
+    withConnectionModeLease: async (
+      _server: string,
+      _user: string,
+      _mode: string,
+      task: () => Promise<unknown>,
+    ) => task(),
     getSession: h.legacyAcquire,
     getLegacySession: h.legacyAcquire,
     getCredentialAwareSession: h.acquire,

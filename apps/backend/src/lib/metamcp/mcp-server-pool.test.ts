@@ -32,6 +32,147 @@ const makePool = () =>
 const key = "server-1\u0000";
 
 describe("real pool rollout transition", () => {
+  it("does not create blocking idle sessions while rollout mode is off", async () => {
+    const pool = makePool();
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+    };
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "off";
+    vi.mocked(connectMetaMcpClient).mockReset();
+    await pool.ensureIdleSessions({ [params.uuid]: params });
+    await pool.ensureIdleSessionForNewServer(params.uuid, params);
+    expect(connectMetaMcpClient).not.toHaveBeenCalled();
+    expect(pool.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+    await pool.cleanupAll();
+  });
+
+  it("drains blocking credential-aware idle before legacy transition", async () => {
+    const pool = makePool();
+    const params: ServerParameters = {
+      uuid: "server-1",
+      name: "server",
+      description: "",
+      status: "active",
+      stderr: "inherit",
+      created_at: "2026-09-30",
+      type: "STREAMABLE_HTTP",
+      url: "https://provider.test/mcp",
+      oauth_user_id: "user-1",
+    };
+    prepare.mockReset().mockResolvedValue({ params });
+    const idleCleanup = vi.fn().mockResolvedValue(undefined);
+    const idle = {
+      client: {},
+      cleanup: idleCleanup,
+    } as unknown as ConnectedClient;
+    const legacy = {
+      client: {},
+      cleanup: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ConnectedClient;
+    const releases: Array<(client: ConnectedClient) => void> = [];
+    vi.mocked(connectMetaMcpClient)
+      .mockReset()
+      .mockImplementation(
+        () => new Promise<ConnectedClient>((resolve) => releases.push(resolve)),
+      );
+    process.env.MCP_OAUTH_EXECUTOR_MODE = "list";
+    const idlePending = pool.ensureIdleSessions({ [params.uuid]: params });
+    await vi.waitFor(() =>
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(1),
+    );
+    const legacyPending = pool.getLegacySession("session", params.uuid, params);
+    expect(connectMetaMcpClient).toHaveBeenCalledTimes(1);
+    releases[0](idle);
+    await idlePending;
+    await vi.waitFor(() =>
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(2),
+    );
+    expect(idleCleanup).toHaveBeenCalledTimes(1);
+    expect(idleCleanup.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(connectMetaMcpClient).mock.invocationCallOrder[1],
+    );
+    releases[1](legacy);
+    await expect(legacyPending).resolves.toBe(legacy);
+    await pool.cleanupAll();
+    expect(pool.getPoolStatus()).toMatchObject({ active: 0, idle: 0 });
+  });
+
+  it.each(["legacy-first", "credential-first"] as const)(
+    "holds the %s mode lease through a suspended operation attempt",
+    async (order) => {
+      const pool = makePool();
+      const params: ServerParameters = {
+        uuid: "server-1",
+        name: "server",
+        description: "",
+        status: "active",
+        stderr: "inherit",
+        created_at: "2026-09-30",
+        type: "STREAMABLE_HTTP",
+        url: "https://provider.test/mcp",
+        oauth_user_id: "user-1",
+        forward_headers: { authorization: "forwarded" },
+      };
+      prepare.mockReset().mockResolvedValue({ params });
+      const firstCleanup = vi.fn().mockResolvedValue(undefined);
+      const clients = [
+        { client: {}, cleanup: firstCleanup },
+        { client: {}, cleanup: vi.fn().mockResolvedValue(undefined) },
+      ] as unknown as ConnectedClient[];
+      vi.mocked(connectMetaMcpClient)
+        .mockReset()
+        .mockResolvedValueOnce(clients[0])
+        .mockResolvedValueOnce(clients[1]);
+      let releaseAttempt!: () => void;
+      const suspended = new Promise<void>((resolve) => {
+        releaseAttempt = resolve;
+      });
+      const run = (operation: "tools/list" | "tools/call", hold: boolean) =>
+        executeMcpOperation(
+          {
+            operation,
+            sessionId: "session",
+            serverUuid: params.uuid,
+            params,
+            deadlineAt: Date.now() + 5_000,
+            retryOnTransportLoss: operation === "tools/list",
+            attempt: async () => {
+              if (hold) await suspended;
+              return { ok: true };
+            },
+          },
+          { pool },
+        );
+      process.env.MCP_OAUTH_EXECUTOR_MODE = "list";
+      const firstOperation = run(
+        order === "legacy-first" ? "tools/call" : "tools/list",
+        true,
+      );
+      await vi.waitFor(() =>
+        expect(connectMetaMcpClient).toHaveBeenCalledTimes(1),
+      );
+      const secondOperation = run(
+        order === "legacy-first" ? "tools/list" : "tools/call",
+        false,
+      );
+      await Promise.resolve();
+      expect(connectMetaMcpClient).toHaveBeenCalledTimes(1);
+      expect(firstCleanup).not.toHaveBeenCalled();
+      releaseAttempt();
+      await expect(firstOperation).resolves.toEqual({ ok: true });
+      await expect(secondOperation).resolves.toEqual({ ok: true });
+      expect(firstCleanup).toHaveBeenCalledTimes(1);
+      await pool.cleanupAll();
+    },
+  );
+
   it("does not health-prewarm a key owned by legacy mode", async () => {
     const pool = makePool();
     const legacy = {
