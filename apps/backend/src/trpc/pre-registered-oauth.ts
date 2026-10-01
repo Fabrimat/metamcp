@@ -94,6 +94,7 @@ export async function persistPreRegisteredOAuthClient(
   // server row is brand new and there is nothing to compare against (a
   // first-ever redirect_uri is never a "change").
   previousRedirectUriOverride: string | null = null,
+  executor?: import("../db/repositories/oauth-sessions.repo").OAuthDbExecutor,
 ): Promise<void> {
   // Per-server loopback override wins when set; otherwise fall back to
   // MetaMCP's own APP_URL-derived callback (today's behaviour).
@@ -104,17 +105,30 @@ export async function persistPreRegisteredOAuthClient(
   const redirectUri = redirectUriOverride ?? resolveRedirectUri();
   const clientInfo = buildPreRegisteredClientInformation(oauth, redirectUri);
 
-  const existing = await repo.findByMcpServerAndUser(mcpServerUuid, userId);
+  const existing = await repo.findByMcpServerAndUser(
+    mcpServerUuid,
+    userId,
+    ...(executor ? [executor] : []),
+  );
   const redirectChanged =
     redirectUriOverride !== (previousRedirectUriOverride ?? null);
   if (redirectChanged) {
-    await repo.invalidateRedirectDependentSessions(mcpServerUuid, redirectUri);
+    await repo.invalidateRedirectDependentSessions(
+      mcpServerUuid,
+      redirectUri,
+      ...(executor ? [executor] : []),
+    );
   }
 
   // Redirect-only edits do not clear explicitly configured client credentials.
   if (oauth.client_id === undefined) return;
   if (!clientInfo) {
-    if (existing) await repo.deleteByMcpServerAndUser(mcpServerUuid, userId);
+    if (existing)
+      await repo.deleteByMcpServerAndUser(
+        mcpServerUuid,
+        userId,
+        ...(executor ? [executor] : []),
+      );
     return;
   }
   const previousClient = existing?.client_information as Record<
@@ -134,9 +148,12 @@ export async function persistPreRegisteredOAuthClient(
     return;
 
   if (isDeepStrictEqual(previousClient, clientInfo)) return;
-  await repo.saveClientRegistration({
-    mcp_server_uuid: mcpServerUuid,
-    user_id: userId,
-    clientInformation: clientInfo as unknown as OAuthClientInformation,
-  });
+  await repo.saveClientRegistration(
+    {
+      mcp_server_uuid: mcpServerUuid,
+      user_id: userId,
+      clientInformation: clientInfo as unknown as OAuthClientInformation,
+    },
+    ...(executor ? [executor] : []),
+  );
 }

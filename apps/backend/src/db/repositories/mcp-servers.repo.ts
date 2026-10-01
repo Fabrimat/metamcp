@@ -19,7 +19,11 @@ function handleDatabaseError(
   operation: string,
   serverName?: string,
 ): never {
-  logger.error(`Database error in ${operation}:`, error);
+  // Update inputs can contain static credentials; database diagnostics may
+  // embed values in their detail field.
+  if (operation === "update")
+    logger.error("Database error updating MCP server");
+  else logger.error(`Database error in ${operation}:`, error);
 
   // Extract the actual PostgreSQL error from Drizzle's error structure
   let pgError: DatabaseError | undefined;
@@ -176,16 +180,18 @@ export class McpServersRepository {
 
   async update(
     input: McpServerUpdateInput,
+    executor: Pick<typeof db, "update"> = db,
   ): Promise<DatabaseMcpServer | undefined> {
     const { uuid, ...updateData } = input;
 
     try {
-      const [updatedServer] = await db
+      const [updatedServer] = await executor
         .update(mcpServersTable)
         .set({
           ...updateData,
           // Preserve a concurrent OAuth discovery/authorization marker.
           oauth_required: sql`${mcpServersTable.oauth_required} OR ${updateData.oauth_required ?? false}`,
+          config_revision: sql`${mcpServersTable.config_revision} + 1`,
         })
         .where(eq(mcpServersTable.uuid, uuid))
         .returning();

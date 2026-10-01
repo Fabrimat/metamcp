@@ -12,11 +12,15 @@ import {
 } from "../schema";
 
 export class NamespaceMappingsRepository {
-  async updateServerStatus(input: NamespaceServerStatusUpdate) {
-    const [updatedMapping] = await db
+  async updateServerStatus(
+    input: NamespaceServerStatusUpdate,
+    executor: Pick<typeof db, "update"> = db,
+  ) {
+    const [updatedMapping] = await executor
       .update(namespaceServerMappingsTable)
       .set({
         status: input.status,
+        config_revision: sql`${namespaceServerMappingsTable.config_revision} + 1`,
       })
       .where(
         and(
@@ -85,8 +89,11 @@ export class NamespaceMappingsRepository {
   /**
    * Find all namespace UUIDs that use a specific MCP server
    */
-  async findNamespacesByServerUuid(serverUuid: string): Promise<string[]> {
-    const mappings = await db
+  async findNamespacesByServerUuid(
+    serverUuid: string,
+    executor: Pick<typeof db, "select"> = db,
+  ): Promise<string[]> {
+    const mappings = await executor
       .select({
         namespace_uuid: namespaceServerMappingsTable.namespace_uuid,
       })
@@ -99,8 +106,11 @@ export class NamespaceMappingsRepository {
   /**
    * Get all existing tool mappings for a namespace
    */
-  async findToolMappingsByNamespace(namespaceUuid: string) {
-    const mappings = await db
+  async findToolMappingsByNamespace(
+    namespaceUuid: string,
+    executor: Pick<typeof db, "select"> = db,
+  ) {
+    const mappings = await executor
       .select()
       .from(namespaceToolMappingsTable)
       .where(eq(namespaceToolMappingsTable.namespace_uuid, namespaceUuid));

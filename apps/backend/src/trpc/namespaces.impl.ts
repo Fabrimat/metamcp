@@ -21,18 +21,21 @@ import { z } from "zod";
 
 import logger from "@/utils/logger";
 
+import { db } from "../db";
 import {
   mcpServersRepository,
   namespaceMappingsRepository,
   namespacesRepository,
   toolsRepository,
 } from "../db/repositories";
+import { ToolCatalogRepository } from "../db/repositories/tool-catalogs.repo";
 import { NamespacesSerializer } from "../db/serializers";
 import {
   clearOverrideCache,
   mapOverrideNameToOriginal,
 } from "../lib/metamcp/metamcp-middleware/tool-overrides.functional";
 import { metaMcpServerPool } from "../lib/metamcp/metamcp-server-pool";
+import { toolCatalogEvents } from "../lib/metamcp/tool-catalog/events";
 
 export const namespacesImplementations = {
   create: async (
@@ -275,6 +278,7 @@ export const namespacesImplementations = {
           message: "Namespace not found",
         };
       }
+      toolCatalogEvents.emitChanged(input.uuid);
 
       // Clean up idle MetaMCP server for the deleted namespace
       try {
@@ -386,6 +390,7 @@ export const namespacesImplementations = {
         user_id: input.user_id,
         mcpServerUuids: input.mcpServerUuids,
       });
+      toolCatalogEvents.emitChanged(input.uuid);
 
       // Invalidate idle MetaMCP server for this namespace since the MCP servers list may have changed
       // Run this asynchronously to avoid blocking the response
@@ -467,12 +472,24 @@ export const namespacesImplementations = {
         };
       }
 
-      const updatedMapping =
-        await namespaceMappingsRepository.updateServerStatus({
-          namespaceUuid: input.namespaceUuid,
-          serverUuid: input.serverUuid,
-          status: input.status,
-        });
+      const updatedMapping = await db.transaction(async (tx) => {
+        const updated = await namespaceMappingsRepository.updateServerStatus(
+          {
+            namespaceUuid: input.namespaceUuid,
+            serverUuid: input.serverUuid,
+            status: input.status,
+          },
+          tx,
+        );
+        if (updated) {
+          // Both transitions invalidate: reactivation must discover again.
+          await new ToolCatalogRepository(tx).invalidateByNamespaceAndServer(
+            input.namespaceUuid,
+            input.serverUuid,
+          );
+        }
+        return updated;
+      });
 
       if (!updatedMapping) {
         return {
@@ -480,6 +497,7 @@ export const namespacesImplementations = {
           message: "Server not found in namespace",
         };
       }
+      toolCatalogEvents.emitChanged(input.namespaceUuid);
 
       // Invalidate idle MetaMCP server for this namespace since server status changed
       // Run this asynchronously to avoid blocking the response
@@ -569,6 +587,7 @@ export const namespacesImplementations = {
           message: "Tool not found in namespace",
         };
       }
+      toolCatalogEvents.emitChanged(input.namespaceUuid);
 
       return {
         success: true as const,
@@ -627,6 +646,7 @@ export const namespacesImplementations = {
           message: "Tool not found in namespace",
         };
       }
+      toolCatalogEvents.emitChanged(input.namespaceUuid);
 
       // Clear the tool overrides cache for this namespace to ensure fresh data is loaded
       clearOverrideCache(input.namespaceUuid);
@@ -868,6 +888,7 @@ export const namespacesImplementations = {
           `Processed ${tools.length} tools for server "${serverName}" (${serverUuid})`,
         );
       }
+      toolCatalogEvents.emitChanged(input.namespaceUuid);
 
       // Invalidate idle MetaMCP server for this namespace since tools were refreshed
       // Run this asynchronously to avoid blocking the response

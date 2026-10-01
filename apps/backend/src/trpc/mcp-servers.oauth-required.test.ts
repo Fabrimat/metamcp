@@ -1,5 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../db", () => ({
+  db: {
+    transaction: (callback: (tx: object) => Promise<unknown>) => callback({}),
+  },
+}));
+vi.mock("../db/repositories/tool-catalogs.repo", () => ({
+  ToolCatalogRepository: class {
+    invalidateByServer = vi.fn().mockResolvedValue(undefined);
+  },
+}));
 vi.mock("../db/repositories", () => ({
   mcpServersRepository: {
     create: vi.fn(),

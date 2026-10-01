@@ -40,7 +40,12 @@ function revision(metadata: CatalogRevisionMetadata) {
 
 /** Pass a Drizzle transaction in place of db to join a caller's mutation atomically. */
 export class ToolCatalogRepository {
-  constructor(private readonly database: typeof db = db) {}
+  constructor(
+    private readonly database: Pick<
+      typeof db,
+      "select" | "update" | "insert"
+    > = db,
+  ) {}
 
   async findByKey(
     key: ToolCatalogKey,
@@ -205,6 +210,18 @@ export class ToolCatalogRepository {
 
   async invalidateByNamespace(namespaceUuid: string): Promise<void> {
     await this.invalidate(eq(toolCatalogsTable.namespace_uuid, namespaceUuid));
+  }
+
+  async invalidateByNamespaceAndServer(
+    namespaceUuid: string,
+    mcpServerUuid: string,
+  ): Promise<void> {
+    await this.invalidate(
+      and(
+        eq(toolCatalogsTable.namespace_uuid, namespaceUuid),
+        eq(toolCatalogsTable.mcp_server_uuid, mcpServerUuid),
+      ),
+    );
   }
 
   async invalidateByServer(mcpServerUuid: string): Promise<void> {

@@ -16,6 +16,7 @@ import {
   toolsTable,
 } from "../schema";
 import { namespaceMappingsRepository } from "./namespace-mappings.repo";
+import { ToolCatalogRepository } from "./tool-catalogs.repo";
 
 export class NamespacesRepository {
   async create(input: NamespaceCreateInput): Promise<DatabaseNamespace> {
@@ -294,6 +295,27 @@ export class NamespacesRepository {
 
   async update(input: NamespaceUpdateInput): Promise<DatabaseNamespace> {
     return await db.transaction(async (tx) => {
+      const [previousNamespace] = await tx
+        .select({ user_id: namespacesTable.user_id })
+        .from(namespacesTable)
+        .where(eq(namespacesTable.uuid, input.uuid));
+      const previousMappings = input.mcpServerUuids
+        ? await tx
+            .select()
+            .from(namespaceServerMappingsTable)
+            .where(eq(namespaceServerMappingsTable.namespace_uuid, input.uuid))
+        : [];
+      const membershipChanged =
+        input.mcpServerUuids !== undefined &&
+        (previousMappings.length !== new Set(input.mcpServerUuids).size ||
+          previousMappings.some(
+            (mapping) =>
+              !input.mcpServerUuids?.includes(mapping.mcp_server_uuid),
+          ));
+      const ownershipChanged =
+        previousNamespace &&
+        input.user_id !== undefined &&
+        previousNamespace.user_id !== input.user_id;
       // Update the namespace
       const [updatedNamespace] = await tx
         .update(namespacesTable)
@@ -316,6 +338,7 @@ export class NamespacesRepository {
         const existingToolMappings =
           await namespaceMappingsRepository.findToolMappingsByNamespace(
             input.uuid,
+            tx,
           );
         const existingToolStatusMap = new Map<string, "ACTIVE" | "INACTIVE">();
 
@@ -336,11 +359,19 @@ export class NamespacesRepository {
 
         // Create new server mappings if any servers are specified
         if (input.mcpServerUuids.length > 0) {
-          const serverMappings = input.mcpServerUuids.map((serverUuid) => ({
-            namespace_uuid: input.uuid,
-            mcp_server_uuid: serverUuid,
-            status: "ACTIVE" as const,
-          }));
+          const serverMappings = input.mcpServerUuids.map((serverUuid) => {
+            const previous = previousMappings.find(
+              (mapping) => mapping.mcp_server_uuid === serverUuid,
+            );
+            return {
+              namespace_uuid: input.uuid,
+              mcp_server_uuid: serverUuid,
+              status: previous?.status ?? ("ACTIVE" as const),
+              config_revision:
+                (previous?.config_revision ?? 0) +
+                (previous && membershipChanged ? 1 : 0),
+            };
+          });
 
           await tx.insert(namespaceServerMappingsTable).values(serverMappings);
 
@@ -366,6 +397,13 @@ export class NamespacesRepository {
             await tx.insert(namespaceToolMappingsTable).values(toolMappings);
           }
         }
+        // Mapping replacement changes the effective namespace composition.
+        // Keep every prior tuple unusable until a complete discovery succeeds.
+        if (membershipChanged)
+          await new ToolCatalogRepository(tx).invalidateByNamespace(input.uuid);
+      }
+      if (ownershipChanged) {
+        await new ToolCatalogRepository(tx).invalidateByNamespace(input.uuid);
       }
 
       return updatedNamespace;

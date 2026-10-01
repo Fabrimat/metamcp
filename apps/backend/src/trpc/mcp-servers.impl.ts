@@ -14,16 +14,19 @@ import { z } from "zod";
 
 import logger from "@/utils/logger";
 
+import { db } from "../db";
 import {
   mcpServersRepository,
   namespaceMappingsRepository,
   oauthSessionsRepository,
 } from "../db/repositories";
+import { ToolCatalogRepository } from "../db/repositories/tool-catalogs.repo";
 import { McpServersSerializer } from "../db/serializers";
 import { mcpServerPool } from "../lib/metamcp/mcp-server-pool";
 import { clearOverrideCache } from "../lib/metamcp/metamcp-middleware/tool-overrides.functional";
 import { metaMcpServerPool } from "../lib/metamcp/metamcp-server-pool";
 import { serverErrorTracker } from "../lib/metamcp/server-error-tracker";
+import { toolCatalogEvents } from "../lib/metamcp/tool-catalog/events";
 import { convertDbServerToParams } from "../lib/metamcp/utils";
 import {
   hasOAuthAuthSurfaceChanged,
@@ -324,6 +327,10 @@ export const mcpServersImplementations = {
         };
       }
 
+      for (const namespaceUuid of new Set(affectedNamespaceUuids)) {
+        toolCatalogEvents.emitChanged(namespaceUuid);
+      }
+
       // Invalidate idle MetaMCP servers for all affected namespaces (async)
       if (affectedNamespaceUuids.length > 0) {
         metaMcpServerPool
@@ -407,19 +414,50 @@ export const mcpServersImplementations = {
 
       const { oauth_client_info: oauthClientInfo, ...serverInput } = input;
 
-      const updatedServer = await mcpServersRepository.update({
-        ...serverInput,
-        // Only touch redirect_uri when the OAuth section was actually part
-        // of this request (oauthClientInfo present) — mirrors the
-        // dirty-field gating the edit form applies before including
-        // oauth_client_info at all, so an unrelated edit (e.g. renaming the
-        // server) cannot silently clear an existing override.
-        ...(oauthClientInfo !== undefined && {
-          redirect_uri: oauthClientInfo?.redirect_uri?.trim() || null,
-        }),
-        oauth_required: server.oauth_required || oauthClientInfo !== undefined,
-        user_id: effectiveUserId,
-      });
+      const { updatedServer, affectedNamespaceUuids } = await db.transaction(
+        async (tx) => {
+          const updatedServer = await mcpServersRepository.update(
+            {
+              ...serverInput,
+              // An omitted OAuth section must not clear the redirect override.
+              ...(oauthClientInfo !== undefined && {
+                redirect_uri: oauthClientInfo?.redirect_uri?.trim() || null,
+              }),
+              oauth_required:
+                server.oauth_required || oauthClientInfo !== undefined,
+              user_id: effectiveUserId,
+            },
+            tx,
+          );
+          if (!updatedServer) throw new Error("MCP server not found");
+
+          if (hasOAuthAuthSurfaceChanged(server, updatedServer)) {
+            await oauthSessionsRepository.bumpAuthSurfaceForServer(
+              updatedServer.uuid,
+              tx,
+            );
+          }
+          if (oauthClientInfo) {
+            await persistPreRegisteredOAuthClient(
+              updatedServer.uuid,
+              userId,
+              oauthClientInfo,
+              oauthSessionsRepository,
+              server.redirect_uri,
+              tx,
+            );
+          }
+          await new ToolCatalogRepository(tx).invalidateByServer(
+            updatedServer.uuid,
+          );
+          const affectedNamespaceUuids =
+            await namespaceMappingsRepository.findNamespacesByServerUuid(
+              updatedServer.uuid,
+              tx,
+            );
+          return { updatedServer, affectedNamespaceUuids };
+        },
+      );
 
       if (!updatedServer) {
         return {
@@ -428,40 +466,8 @@ export const mcpServersImplementations = {
         };
       }
 
-      const authSurfaceChanged = hasOAuthAuthSurfaceChanged(
-        server,
-        updatedServer,
-      );
-      if (authSurfaceChanged) {
-        await oauthSessionsRepository.bumpAuthSurfaceForServer(
-          updatedServer.uuid,
-        );
-      }
-
-      if (oauthClientInfo) {
-        try {
-          // A server-wide redirect change invalidates every principal's old
-          // authorization material while preserving manual registration.
-          await persistPreRegisteredOAuthClient(
-            updatedServer.uuid,
-            userId,
-            oauthClientInfo,
-            oauthSessionsRepository,
-            server.redirect_uri,
-          );
-        } catch (error) {
-          logger.error(
-            `Error persisting pre-registered OAuth client for server ${updatedServer.uuid}:`,
-            error,
-          );
-          return {
-            success: false as const,
-            message:
-              error instanceof Error
-                ? `Server updated but OAuth client persistence failed: ${error.message}`
-                : "Server updated but OAuth client persistence failed",
-          };
-        }
+      for (const namespaceUuid of new Set(affectedNamespaceUuids)) {
+        toolCatalogEvents.emitChanged(namespaceUuid);
       }
 
       // Reset error status for stdio servers when they are updated
@@ -498,11 +504,6 @@ export const mcpServersImplementations = {
       }
 
       // Find affected namespaces and invalidate their idle MetaMCP servers (async)
-      const affectedNamespaceUuids =
-        await namespaceMappingsRepository.findNamespacesByServerUuid(
-          updatedServer.uuid,
-        );
-
       if (affectedNamespaceUuids.length > 0) {
         metaMcpServerPool
           .invalidateIdleServers(affectedNamespaceUuids)
@@ -547,12 +548,11 @@ export const mcpServersImplementations = {
         data: McpServersSerializer.serializeMcpServer(updatedServer),
         message: "MCP server updated successfully",
       };
-    } catch (error) {
-      logger.error("Error updating MCP server:", error);
+    } catch (_error) {
+      logger.error("Error updating MCP server");
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: "Failed to update MCP server",
       };
     }
   },

@@ -17,7 +17,10 @@ import { oauthSessionsTable } from "../schema";
 
 export type OAuthCredentialKey = OAuthSessionKey;
 export type OAuthCredentialSnapshot = DatabaseOAuthSession;
-export type OAuthDbExecutor = Pick<typeof db, "select" | "update">;
+export type OAuthDbExecutor = Pick<
+  typeof db,
+  "select" | "update" | "insert" | "delete"
+>;
 
 export type AuthorizationArtifactsInput = OAuthCredentialKey & {
   codeVerifier?: string | null;
@@ -127,14 +130,15 @@ export class OAuthSessionsRepository {
 
   async saveClientRegistration(
     input: ClientRegistrationInput,
+    executor: OAuthDbExecutor = db,
   ): Promise<OAuthCredentialSnapshot> {
-    const existing = await this.findCredential(input);
+    const existing = await this.findCredential(input, executor);
     if (
       existing &&
       isDeepStrictEqual(existing.client_information, input.clientInformation)
     )
       return existing;
-    const [row] = await db
+    const [row] = await executor
       .insert(oauthSessionsTable)
       .values({
         mcp_server_uuid: input.mcp_server_uuid,
@@ -232,8 +236,9 @@ export class OAuthSessionsRepository {
 
   async bumpAuthSurfaceForServer(
     mcpServerUuid: string,
+    executor: OAuthDbExecutor = db,
   ): Promise<OAuthCredentialSnapshot[]> {
-    return db
+    return executor
       .update(oauthSessionsTable)
       .set({
         auth_surface_revision: sql`${oauthSessionsTable.auth_surface_revision} + 1`,
@@ -285,8 +290,9 @@ export class OAuthSessionsRepository {
   async invalidateRedirectDependentSessions(
     mcpServerUuid: string,
     redirectUri: string,
+    executor: OAuthDbExecutor = db,
   ): Promise<void> {
-    const sessions = await db
+    const sessions = await executor
       .select()
       .from(oauthSessionsTable)
       .where(eq(oauthSessionsTable.mcp_server_uuid, mcpServerUuid));
@@ -302,7 +308,7 @@ export class OAuthSessionsRepository {
           : registrationKind === "legacy_unconfirmed"
             ? { ...client, _metamcp_registration: "legacy_unconfirmed" }
             : {};
-      await db
+      await executor
         .update(oauthSessionsTable)
         .set({
           client_information:
@@ -311,6 +317,7 @@ export class OAuthSessionsRepository {
           code_verifier: null,
           expected_state: null,
           discovery_state: null,
+          auth_surface_revision: sql`${oauthSessionsTable.auth_surface_revision} + 1`,
           updated_at: sql`NOW()`,
         })
         .where(
@@ -326,8 +333,9 @@ export class OAuthSessionsRepository {
   async findByMcpServerAndUser(
     mcpServerUuid: string,
     userId: string,
+    executor: OAuthDbExecutor = db,
   ): Promise<DatabaseOAuthSession | undefined> {
-    const [session] = await db
+    const [session] = await executor
       .select()
       .from(oauthSessionsTable)
       .where(
@@ -496,8 +504,9 @@ export class OAuthSessionsRepository {
   async deleteByMcpServerAndUser(
     mcpServerUuid: string,
     userId: string,
+    executor: OAuthDbExecutor = db,
   ): Promise<DatabaseOAuthSession | undefined> {
-    const [deletedSession] = await db
+    const [deletedSession] = await executor
       .delete(oauthSessionsTable)
       .where(
         and(
