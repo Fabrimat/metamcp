@@ -281,6 +281,35 @@ describe("ToolCatalogRepository", () => {
     });
   });
 
+  it("does not downgrade expired to stale from a late reader of the same version", async () => {
+    const catalog = await repo.replaceCompleteCatalog(
+      key,
+      [toolV1],
+      "same-hash",
+      metadata,
+      now,
+    );
+    if (!catalog) throw new Error("initial catalog insert failed");
+
+    expect(
+      await repo.updateDerivedState(
+        key,
+        "same-hash",
+        "expired",
+        catalog.row_version,
+      ),
+    ).toBe(true);
+    expect(
+      await repo.updateDerivedState(
+        key,
+        "same-hash",
+        "stale",
+        catalog.row_version,
+      ),
+    ).toBe(false);
+    expect((await repo.findByKey(key))?.state).toBe("expired");
+  });
+
   it("conditional complete replacement rejects a late discovery after invalidation", async () => {
     const original = await repo.replaceCompleteCatalog(
       key,

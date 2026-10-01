@@ -1,5 +1,5 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { and, eq, ne, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 
 import { db } from "../index";
 import { toolCatalogsTable } from "../schema";
@@ -179,8 +179,9 @@ export class ToolCatalogRepository {
           identity(key),
           eq(toolCatalogsTable.catalog_hash, expectedCatalogHash),
           eq(toolCatalogsTable.row_version, expectedRowVersion),
-          ne(toolCatalogsTable.state, "invalidated"),
-          ne(toolCatalogsTable.state, state),
+          state === "stale"
+            ? eq(toolCatalogsTable.state, "fresh")
+            : inArray(toolCatalogsTable.state, ["fresh", "stale"]),
         ),
       )
       .returning({ uuid: toolCatalogsTable.uuid });
