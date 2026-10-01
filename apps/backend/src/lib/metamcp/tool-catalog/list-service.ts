@@ -249,11 +249,11 @@ export class ToolCatalogListService {
     return { tools: surface.tools };
   }
 
-  /** Recompute a complete visible surface without initiating upstream discovery. */
+  /** Recompute a visible surface; notification mode bounds live forwarded discovery. */
   async listEffectiveTools(
     context: MetaMCPHandlerContext,
     requestMeta: Record<string, unknown> | undefined,
-    options: { mode: "serve" | "no-refresh" },
+    options: { mode: "serve" | "no-refresh" | "notification" },
   ): Promise<{ tools: Tool[]; hash: string }> {
     let sources: ListSource[];
     try {
@@ -263,6 +263,7 @@ export class ToolCatalogListService {
     }
     const catalogs: RawCatalogSource[] = [];
     let failures = 0;
+    let readFailure = false;
     let servableCatalogCount = 0;
     await Promise.all(
       sources.map(async (source) => {
@@ -272,14 +273,23 @@ export class ToolCatalogListService {
           const tools = source.catalogSource
             ? (
                 await this.deps.coordinator.getCatalog(source.catalogSource, {
-                  mode: options.mode,
+                  mode:
+                    options.mode === "notification"
+                      ? "no-refresh"
+                      : options.mode,
                 })
               ).tools
             : await this.deps.liveDiscovery(source, context, requestMeta);
           servableCatalogCount++;
           catalogs.push({ ...source, tools });
-        } catch {
+        } catch (error) {
           failures++;
+          if (
+            options.mode === "notification" &&
+            source.catalogSource &&
+            !(error instanceof CatalogUnavailableError)
+          )
+            readFailure = true;
           logger.error("Tool catalog source unavailable", {
             namespaceUuid: context.namespaceUuid,
             serverUuid: source.serverUuid,
@@ -288,8 +298,9 @@ export class ToolCatalogListService {
       }),
     );
     if (
+      readFailure ||
       (options.mode === "no-refresh" && failures > 0) ||
-      (servableCatalogCount === 0 && failures > 0)
+      (options.mode === "serve" && servableCatalogCount === 0 && failures > 0)
     )
       throw new CatalogUnavailableError();
     const surface = resolveEffectiveToolSurface(

@@ -121,7 +121,7 @@ describe("production MCP tool-list adapter", () => {
       expect(h.listEffectiveTools).toHaveBeenCalledWith(
         expect.objectContaining({ namespaceUuid, sessionId: "client-session" }),
         undefined,
-        { mode: "no-refresh" },
+        { mode: "notification" },
       );
     } finally {
       await cleanup();

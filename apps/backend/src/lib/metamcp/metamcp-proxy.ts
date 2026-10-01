@@ -150,7 +150,7 @@ export const createServer = async (
         namespaceUuid,
         listToolsNoRefresh: () =>
           toolCatalogListService.listEffectiveTools(handlerContext, undefined, {
-            mode: "no-refresh",
+            mode: "notification",
           }),
         sendToolListChanged: () => server.sendToolListChanged(),
       })

@@ -24,6 +24,7 @@ import { getCanonicalAuthorization } from "../../oauth-upstream/credential-manag
 import { getMcpServers } from "../fetch-metamcp";
 import type { MetaMCPHandlerContext } from "../metamcp-middleware/functional-middleware";
 import { CatalogUnavailableError } from "./coordinator";
+import { subscribeToToolListChanges, ToolCatalogEvents } from "./events";
 import {
   catalogAuthMode,
   type ListSource,
@@ -48,7 +49,9 @@ function fixture() {
     catalogSource: {} as never,
   };
   const getCatalog = vi.fn(
-    async (): Promise<{ tools: Tool[]; state: "fresh" | "stale" }> => ({
+    async (
+      _source: NonNullable<ListSource["catalogSource"]>,
+    ): Promise<{ tools: Tool[]; state: "fresh" | "stale" }> => ({
       tools: [tool],
       state: "fresh",
     }),
@@ -161,6 +164,119 @@ describe("ToolCatalogListService", () => {
       f.service.listEffectiveTools(context, undefined, { mode: "no-refresh" }),
     ).rejects.toBeInstanceOf(CatalogUnavailableError);
     expect(f.liveDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("notifies from the remaining visible tools after a catalog is invalidated", async () => {
+    const f = fixture();
+    f.loadSources.mockResolvedValue([
+      f.source,
+      { ...f.source, serverUuid: "server-b", catalogSource: {} as never },
+    ]);
+    f.getCatalog.mockImplementation(async (source) => {
+      if (source === f.source.catalogSource)
+        throw new CatalogUnavailableError();
+      return { tools: [tool], state: "fresh" };
+    });
+    const surface = await f.service.listEffectiveTools(context, undefined, {
+      mode: "notification",
+    });
+    expect(surface.tools.map((item) => item.name)).toEqual(["Search__search"]);
+    expect(f.liveDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("notifies with an empty surface after the only catalog is invalidated", async () => {
+    const f = fixture();
+    const events = new ToolCatalogEvents();
+    const initial = await f.service.listEffectiveTools(context, undefined, {
+      mode: "serve",
+    });
+    const send = vi.fn(async () => undefined);
+    const subscription = subscribeToToolListChanges({
+      events,
+      namespaceUuid: context.namespaceUuid,
+      listToolsNoRefresh: () =>
+        f.service.listEffectiveTools(context, undefined, {
+          mode: "notification",
+        }),
+      sendToolListChanged: send,
+    });
+    subscription.recordReturnedHash(initial.hash);
+    f.getCatalog.mockRejectedValue(new CatalogUnavailableError());
+    events.emitChanged(context.namespaceUuid);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    const surface = await f.service.listEffectiveTools(context, undefined, {
+      mode: "notification",
+    });
+    expect(surface.tools).toEqual([]);
+    expect(surface.hash).not.toBe(initial.hash);
+    f.getCatalog.mockResolvedValue({ tools: [tool], state: "fresh" });
+    events.emitChanged(context.namespaceUuid);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(subscription.currentHash()).toBe(initial.hash);
+    subscription.unsubscribe();
+  });
+
+  it("includes live forwarded-header sources in a notification snapshot", async () => {
+    const f = fixture();
+    f.loadSources.mockResolvedValue([
+      { ...f.source, catalogSource: undefined, liveParams: {} as never },
+    ]);
+    const surface = await f.service.listEffectiveTools(context, undefined, {
+      mode: "notification",
+    });
+    expect(surface.tools.map((item) => item.name)).toEqual(["Search__search"]);
+    expect(f.liveDiscovery).toHaveBeenCalledOnce();
+  });
+
+  it("omits an unavailable forwarded-header source from the notification snapshot", async () => {
+    const f = fixture();
+    f.loadSources.mockResolvedValue([
+      { ...f.source, catalogSource: undefined, liveParams: {} as never },
+    ]);
+    f.liveDiscovery.mockRejectedValue(new CatalogUnavailableError());
+    const surface = await f.service.listEffectiveTools(context, undefined, {
+      mode: "notification",
+    });
+    expect(surface.tools).toEqual([]);
+  });
+
+  it("notifies when a forwarded-header source becomes unavailable", async () => {
+    const f = fixture();
+    f.loadSources.mockResolvedValue([
+      { ...f.source, catalogSource: undefined, liveParams: {} as never },
+    ]);
+    const initial = await f.service.listEffectiveTools(context, undefined, {
+      mode: "serve",
+    });
+    const events = new ToolCatalogEvents();
+    const send = vi.fn(async () => undefined);
+    const subscription = subscribeToToolListChanges({
+      events,
+      namespaceUuid: context.namespaceUuid,
+      listToolsNoRefresh: () =>
+        f.service.listEffectiveTools(context, undefined, {
+          mode: "notification",
+        }),
+      sendToolListChanged: send,
+    });
+    subscription.recordReturnedHash(initial.hash);
+    f.liveDiscovery.mockRejectedValue(new CatalogUnavailableError());
+    events.emitChanged(context.namespaceUuid);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    events.emitChanged(context.namespaceUuid);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(send).toHaveBeenCalledOnce();
+    subscription.unsubscribe();
+  });
+
+  it("does not turn catalog read failures into an empty notification surface", async () => {
+    const f = fixture();
+    f.getCatalog.mockRejectedValue(new Error("database unavailable"));
+    await expect(
+      f.service.listEffectiveTools(context, undefined, {
+        mode: "notification",
+      }),
+    ).rejects.toBeInstanceOf(CatalogUnavailableError);
   });
 
   it("treats a complete empty catalog as servable", async () => {
