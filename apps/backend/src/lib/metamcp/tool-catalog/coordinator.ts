@@ -28,6 +28,7 @@ import {
 import { hashCompleteTools } from "./revision";
 
 export class CatalogUnavailableError extends Error {
+  readonly retryable = true;
   constructor() {
     super("Tool catalog is unavailable");
     this.name = "CatalogUnavailableError";
@@ -260,6 +261,66 @@ export class ToolCatalogCoordinator {
 
   async flushRefresh(key: ToolCatalogKey): Promise<void> {
     await this.flights.get(keyString(key))?.catch(() => undefined);
+  }
+
+  /** Persist an already complete live discovery. Never enumerate a second time. */
+  async ingestCompleteCatalog(
+    source: CatalogSource,
+    tools: Tool[],
+  ): Promise<void> {
+    const deadlineAt =
+      Date.now() +
+      this.deps.config(source.key.namespaceUuid).discoveryTimeoutMs;
+    const current = await source.revalidate();
+    if (!matches(source, current)) throw new CatalogUnavailableError();
+    const client = await connectBeforeDeadline(this.deps.pool, deadlineAt);
+    const lockKey = advisoryKey(source.key);
+    let locked = false;
+    try {
+      const acquired = await client.query(
+        "SELECT pg_try_advisory_lock($1::bigint) AS acquired",
+        [lockKey],
+      );
+      locked = acquired.rows[0]?.acquired === true;
+      if (!locked) throw new CatalogUnavailableError();
+      const latest = await source.revalidate();
+      if (!matches(source, latest)) throw new CatalogUnavailableError();
+      const attempted = await this.deps.repository.recordAttempt(
+        source.key,
+        latest.metadata,
+        new Date(),
+      );
+      const verified = await source.revalidate();
+      if (!matches(source, verified)) throw new CatalogUnavailableError();
+      const completedAt = new Date();
+      const committed = await this.deps.repository.replaceCompleteCatalog(
+        source.key,
+        tools,
+        hashCompleteTools(tools),
+        verified.metadata,
+        completedAt,
+        attempted.row_version,
+      );
+      if (!committed) throw new CatalogUnavailableError();
+      void legacyToolProjection
+        .enqueue(source.key.mcpServerUuid, tools)
+        .catch(() => {
+          logger.error("Administrative tool projection failed", {
+            namespaceUuid: source.key.namespaceUuid,
+            serverUuid: source.key.mcpServerUuid,
+          });
+        });
+    } finally {
+      try {
+        if (locked)
+          await client.query(
+            "SELECT pg_advisory_unlock($1::bigint) AS acquired",
+            [lockKey],
+          );
+      } finally {
+        client.release();
+      }
+    }
   }
 
   private async refresh(

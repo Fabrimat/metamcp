@@ -28,6 +28,9 @@ import {
   createToolOverridesListToolsMiddleware,
 } from "../../../lib/metamcp/metamcp-middleware/tool-overrides.functional";
 import { executeMcpOperation } from "../../../lib/metamcp/operation-executor";
+import { resolveToolCatalogConfig } from "../../../lib/metamcp/tool-catalog/config";
+import { discoverCompleteToolCatalog } from "../../../lib/metamcp/tool-catalog/discovery";
+import { toolCatalogListService } from "../../../lib/metamcp/tool-catalog/list-service";
 import { sanitizeName } from "../../../lib/metamcp/utils";
 
 async function operationOptions() {
@@ -49,10 +52,29 @@ export const createOriginalListToolsHandler = (
   includeInactiveServers: boolean = false,
 ): ListToolsHandler => {
   return async (request, context) => {
+    const catalogFlags = resolveToolCatalogConfig(
+      process.env,
+      context.namespaceUuid,
+    );
+    if (catalogFlags.readsEnabled)
+      return toolCatalogListService.listTools(context, request.params?._meta);
     const serverParams = await getMcpServers(
       context.namespaceUuid,
       includeInactiveServers,
     );
+    let shadowSources:
+      | Awaited<ReturnType<typeof toolCatalogListService.captureLiveSources>>
+      | undefined;
+    if (catalogFlags.writesEnabled) {
+      try {
+        shadowSources =
+          await toolCatalogListService.captureLiveSources(context);
+      } catch {
+        logger.error("Shadow tool catalog source capture failed", {
+          namespaceUuid: context.namespaceUuid,
+        });
+      }
+    }
     const allTools: Tool[] = [];
     await Promise.allSettled(
       Object.entries(serverParams).map(async ([serverUuid, params]) => {
@@ -70,20 +92,52 @@ export const createOriginalListToolsHandler = (
               if (!client.getServerCapabilities()?.tools) return [];
               const serverName =
                 params.name || client.getServerVersion()?.name || "";
-              const pages: Tool[] = [];
-              let cursor: string | undefined;
-              do {
-                const result: ListToolsResult = await client.request(
-                  {
-                    method: "tools/list",
-                    params: { cursor, _meta: request.params?._meta },
-                  },
-                  ListToolsResultSchema,
-                  requestOptions,
-                );
-                pages.push(...result.tools);
-                cursor = result.nextCursor;
-              } while (cursor);
+              const pages = catalogFlags.writesEnabled
+                ? await discoverCompleteToolCatalog({
+                    deadlineAt,
+                    requestPage: (cursor, signal) =>
+                      client.request(
+                        {
+                          method: "tools/list",
+                          params: {
+                            ...(cursor ? { cursor } : {}),
+                            _meta: request.params?._meta,
+                          },
+                        },
+                        ListToolsResultSchema,
+                        { ...requestOptions, signal },
+                      ),
+                  })
+                : await (async () => {
+                    const complete: Tool[] = [];
+                    let cursor: string | undefined;
+                    do {
+                      const result: ListToolsResult = await client.request(
+                        {
+                          method: "tools/list",
+                          params: { cursor, _meta: request.params?._meta },
+                        },
+                        ListToolsResultSchema,
+                        requestOptions,
+                      );
+                      complete.push(...result.tools);
+                      cursor = result.nextCursor;
+                    } while (cursor);
+                    return complete;
+                  })();
+              if (catalogFlags.writesEnabled && shadowSources) {
+                try {
+                  await toolCatalogListService.ingestLiveDiscovery(
+                    shadowSources.get(serverUuid),
+                    pages,
+                  );
+                } catch {
+                  logger.error("Shadow tool catalog ingest failed", {
+                    namespaceUuid: context.namespaceUuid,
+                    serverUuid,
+                  });
+                }
+              }
               return pages.map((tool) => ({
                 ...tool,
                 name: `${sanitizeName(serverName)}__${tool.name}`,
@@ -188,13 +242,17 @@ export const createMiddlewareEnabledHandlers = (
   const originalCallToolHandler = createOriginalCallToolHandler();
 
   // Compose middleware with handlers
-  const listToolsWithMiddleware = compose(
+  const liveListToolsWithMiddleware = compose(
     createToolOverridesListToolsMiddleware({ cacheEnabled: true }),
     createFilterListToolsMiddleware({ cacheEnabled: true }),
     // Add more middleware here as needed
     // createLoggingMiddleware(),
     // createRateLimitingMiddleware(),
   )(originalListToolsHandler);
+  const listToolsWithMiddleware: ListToolsHandler = (request, context) =>
+    resolveToolCatalogConfig(process.env, context.namespaceUuid).readsEnabled
+      ? originalListToolsHandler(request, context)
+      : liveListToolsWithMiddleware(request, context);
 
   const callToolWithMiddleware = compose(
     createAuditCallToolMiddleware({ resolveToolIdentity }),

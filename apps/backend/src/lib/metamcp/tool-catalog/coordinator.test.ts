@@ -415,4 +415,34 @@ describe("catalog coordinator", () => {
     expect(executeMcpOperation).not.toHaveBeenCalled();
     expect(f.lock.release).toHaveBeenCalledOnce();
   });
+  it("ingests already complete live tools without enumerating upstream", async () => {
+    const f = setup();
+    await f.coordinator.ingestCompleteCatalog(f.source, tools);
+    expect(executeMcpOperation).not.toHaveBeenCalled();
+    expect(f.repository.replaceCompleteCatalog).toHaveBeenCalledWith(
+      f.source.key,
+      tools,
+      hashCompleteTools(tools),
+      f.source.metadata,
+      expect.any(Date),
+      expect.any(Number),
+    );
+    expect(f.lock.query).toHaveBeenCalledWith(
+      "SELECT pg_try_advisory_lock($1::bigint) AS acquired",
+      [expect.any(String)],
+    );
+    expect(f.lock.release).toHaveBeenCalledOnce();
+  });
+  it("rejects shadow ingest after its source changes", async () => {
+    const f = setup();
+    vi.mocked(f.source.revalidate).mockResolvedValueOnce({
+      ...f.source,
+      mappingRevision: f.source.mappingRevision + 1,
+    });
+    await expect(
+      f.coordinator.ingestCompleteCatalog(f.source, tools),
+    ).rejects.toBeInstanceOf(CatalogUnavailableError);
+    expect(f.repository.replaceCompleteCatalog).not.toHaveBeenCalled();
+    expect(f.lock.release).not.toHaveBeenCalled();
+  });
 });

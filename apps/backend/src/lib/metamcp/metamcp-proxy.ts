@@ -55,6 +55,9 @@ import {
   createToolOverridesListToolsMiddleware,
 } from "./metamcp-middleware/tool-overrides.functional";
 import { executeMcpOperation } from "./operation-executor";
+import { resolveToolCatalogConfig } from "./tool-catalog/config";
+import { discoverCompleteToolCatalog } from "./tool-catalog/discovery";
+import { toolCatalogListService } from "./tool-catalog/list-service";
 import { parseToolName } from "./tool-name-parser";
 import { sanitizeName } from "./utils";
 
@@ -139,6 +142,12 @@ export const createServer = async (
     request,
     context,
   ) => {
+    const catalogFlags = resolveToolCatalogConfig(
+      process.env,
+      context.namespaceUuid,
+    );
+    if (catalogFlags.readsEnabled)
+      return toolCatalogListService.listTools(context, request.params?._meta);
     console.log(
       "[DEBUG-TOOLS] 🔍 tools/list called for namespace:",
       namespaceUuid,
@@ -148,6 +157,19 @@ export const createServer = async (
       context.namespaceUuid,
       includeInactiveServers,
     );
+    let shadowSources:
+      | Awaited<ReturnType<typeof toolCatalogListService.captureLiveSources>>
+      | undefined;
+    if (catalogFlags.writesEnabled) {
+      try {
+        shadowSources =
+          await toolCatalogListService.captureLiveSources(context);
+      } catch {
+        logger.error("Shadow tool catalog source capture failed", {
+          namespaceUuid,
+        });
+      }
+    }
 
     // Extract forwarded headers from client request for servers that need them
     const forwardedHeadersByServer = context.clientRequestHeaders
@@ -243,6 +265,23 @@ export const createServer = async (
 
               // Pagination belongs to one attempt. A retry starts with no
               // cursor and discards every page from the failed transport.
+              if (catalogFlags.writesEnabled) {
+                return discoverCompleteToolCatalog({
+                  deadlineAt,
+                  requestPage: (cursor, signal) =>
+                    client.request(
+                      {
+                        method: "tools/list",
+                        params: {
+                          ...(cursor ? { cursor } : {}),
+                          _meta: request.params?._meta,
+                        },
+                      },
+                      ListToolsResultSchema,
+                      { ...requestOptions, signal },
+                    ),
+                });
+              }
               const pages: Tool[] = [];
               let cursor: string | undefined;
               do {
@@ -264,6 +303,20 @@ export const createServer = async (
           console.log(
             `[DEBUG-TOOLS] ⏱️  Fetched ${allServerTools.length} tools from ${serverName} in ${(performance.now() - toolFetchStart).toFixed(2)}ms`,
           );
+
+          if (catalogFlags.writesEnabled && shadowSources) {
+            try {
+              await toolCatalogListService.ingestLiveDiscovery(
+                shadowSources.get(mcpServerUuid),
+                allServerTools,
+              );
+            } catch {
+              logger.error("Shadow tool catalog ingest failed", {
+                namespaceUuid,
+                serverUuid: mcpServerUuid,
+              });
+            }
+          }
 
           // Use original tools for client response (middleware will be applied later)
           const toolsWithSource = allServerTools.map((tool) => {
@@ -448,10 +501,16 @@ export const createServer = async (
 
   // Set up the handlers with middleware
   server.setRequestHandler(ListToolsRequestSchema, async (request) => {
-    const result = await listToolsWithMiddleware(request, handlerContext);
+    const catalogReads = resolveToolCatalogConfig(
+      process.env,
+      handlerContext.namespaceUuid,
+    ).readsEnabled;
+    const result = catalogReads
+      ? await originalListToolsHandler(request, handlerContext)
+      : await listToolsWithMiddleware(request, handlerContext);
     const adminContext = getAdminToolsContext(handlerContext.sessionId);
 
-    if (adminContext?.enabled && adminContext.userId) {
+    if (!catalogReads && adminContext?.enabled && adminContext.userId) {
       result.tools.push(...getAdminToolsForMcp());
     }
 

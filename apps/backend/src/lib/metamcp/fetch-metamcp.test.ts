@@ -25,6 +25,7 @@ const { findByMcpServerAndUser, queryRows, SERVER_ROW } = vi.hoisted(() => ({
     bearerToken: null,
     headers: {},
     forward_headers: {},
+    oauth_required: false,
     status: "ACTIVE",
     error_status: "NONE",
     namespace_user_id: "user-1",
@@ -67,6 +68,17 @@ describe("getMcpServers — expires_at must survive into ServerParameters.oauth_
     const servers = await getMcpServers("namespace-uuid");
 
     expect(Object.keys(servers)).toContain(SERVER_ROW.uuid);
+    expect(servers[SERVER_ROW.uuid].error_status).toBe("error");
+  });
+
+  it("preserves OAuth-required policy when its credential row is missing", async () => {
+    queryRows.mockResolvedValue([{ ...SERVER_ROW, oauth_required: true }]);
+    findByMcpServerAndUser.mockResolvedValue(undefined);
+    const servers = await getMcpServers("namespace-uuid");
+    expect(servers[SERVER_ROW.uuid]).toMatchObject({
+      oauth_required: true,
+      oauth_credential_uuid: undefined,
+    });
   });
 
   it("carries canonical credential identity, generation and authorization state", async () => {

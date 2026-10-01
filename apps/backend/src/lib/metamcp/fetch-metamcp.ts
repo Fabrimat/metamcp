@@ -50,6 +50,7 @@ export async function getMcpServers(
         bearerToken: mcpServersTable.bearerToken,
         headers: mcpServersTable.headers,
         forward_headers: mcpServersTable.forward_headers,
+        oauth_required: mcpServersTable.oauth_required,
         status: namespaceServerMappingsTable.status,
         error_status: mcpServersTable.error_status,
         namespace_user_id: namespacesTable.user_id,
@@ -116,6 +117,7 @@ export async function getMcpServers(
         oauth_credential_uuid: oauthSession?.uuid,
         oauth_token_generation: oauthSession?.token_generation,
         oauth_authorization_state: oauthSession?.authorization_state,
+        oauth_required: server.oauth_required,
         bearerToken: server.bearerToken,
       };
 

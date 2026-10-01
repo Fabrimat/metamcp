@@ -2,6 +2,7 @@ import type { ServerParameters } from "@repo/zod-types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { executeMcpOperation } from "../../../lib/metamcp/operation-executor";
+import { toolCatalogListService } from "../../../lib/metamcp/tool-catalog/list-service";
 import {
   createOriginalCallToolHandler,
   createOriginalListToolsHandler,
@@ -38,6 +39,15 @@ vi.mock("../../../lib/metamcp/mcp-server-pool", () => ({
 }));
 vi.mock("../../../lib/metamcp/fetch-metamcp", () => ({
   getMcpServers: h.getServers,
+}));
+vi.mock("../../../lib/metamcp/tool-catalog/list-service", () => ({
+  toolCatalogListService: {
+    listTools: vi.fn(),
+    captureLiveSources: vi.fn(
+      async () => new Map([["server", { serverUuid: "server" }]]),
+    ),
+    ingestLiveDiscovery: vi.fn(),
+  },
 }));
 vi.mock("../../../lib/config.service", () => ({
   configService: {
@@ -116,6 +126,7 @@ const invoke = (operation: string) =>
 
 describe("OpenAPI executor routing", () => {
   beforeEach(() => {
+    vi.unstubAllEnvs();
     process.env.MCP_OAUTH_EXECUTOR_MODE = "all";
     vi.clearAllMocks();
     h.stale.mockReset().mockResolvedValue(response);
@@ -258,5 +269,33 @@ describe("OpenAPI executor routing", () => {
     expect(h.stale).toHaveBeenCalledOnce();
     expect(h.replacement).not.toHaveBeenCalled();
     expect(h.discard).not.toHaveBeenCalled();
+  });
+  it("ingests the complete live response once when catalog writes are enabled", async () => {
+    vi.stubEnv("MCP_TOOL_CATALOG_WRITES_ENABLED", "true");
+    await expect(invoke("tools/list")).resolves.toMatchObject({
+      tools: [{ name: "railway__deploy" }],
+    });
+    expect(h.replacement).toHaveBeenCalledOnce();
+    expect(
+      vi.mocked(toolCatalogListService.captureLiveSources).mock
+        .invocationCallOrder[0],
+    ).toBeLessThan(h.replacement.mock.invocationCallOrder[0]);
+    expect(toolCatalogListService.ingestLiveDiscovery).toHaveBeenCalledWith(
+      { serverUuid: "server" },
+      response.tools,
+    );
+  });
+  it("uses the catalog result when reads are enabled", async () => {
+    vi.stubEnv("MCP_TOOL_CATALOG_WRITES_ENABLED", "true");
+    vi.stubEnv("MCP_TOOL_CATALOG_READS_ENABLED", "true");
+    vi.mocked(toolCatalogListService.listTools).mockResolvedValue({
+      tools: [],
+    });
+    await expect(invoke("tools/list")).resolves.toEqual({ tools: [] });
+    expect(toolCatalogListService.listTools).toHaveBeenCalledWith(context, {
+      progressToken: "progress",
+    });
+    expect(h.getServers).not.toHaveBeenCalled();
+    expect(h.acquire).not.toHaveBeenCalled();
   });
 });
