@@ -249,6 +249,38 @@ describe("ToolCatalogRepository", () => {
     expect(applied).toBe(false);
   });
 
+  it("derived state does not fence an in-flight complete discovery", async () => {
+    await repo.replaceCompleteCatalog(key, [toolV1], "hash-old", metadata, now);
+    const attempt = await repo.recordAttempt(key, metadata, later);
+    expect(
+      await repo.updateDerivedState(
+        key,
+        "hash-old",
+        "stale",
+        attempt.row_version,
+      ),
+    ).toBe(true);
+
+    const completedAt = new Date(later.getTime() + 60_000);
+    const completed = await repo.replaceCompleteCatalog(
+      key,
+      [toolV2],
+      "hash-new",
+      metadata,
+      completedAt,
+      attempt.row_version,
+    );
+    expect(completed).toMatchObject({
+      state: "fresh",
+      tools: [toolV2],
+      last_success_at: completedAt,
+    });
+    expect(await repo.findByKey(key)).toMatchObject({
+      state: "fresh",
+      catalog_hash: "hash-new",
+    });
+  });
+
   it("conditional complete replacement rejects a late discovery after invalidation", async () => {
     const original = await repo.replaceCompleteCatalog(
       key,

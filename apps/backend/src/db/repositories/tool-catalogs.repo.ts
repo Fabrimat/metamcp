@@ -173,16 +173,14 @@ export class ToolCatalogRepository {
   ): Promise<boolean> {
     const rows = await this.database
       .update(toolCatalogsTable)
-      .set({
-        state,
-        row_version: sql`${toolCatalogsTable.row_version} + 1`,
-      })
+      .set({ state })
       .where(
         and(
           identity(key),
           eq(toolCatalogsTable.catalog_hash, expectedCatalogHash),
           eq(toolCatalogsTable.row_version, expectedRowVersion),
           ne(toolCatalogsTable.state, "invalidated"),
+          ne(toolCatalogsTable.state, state),
         ),
       )
       .returning({ uuid: toolCatalogsTable.uuid });
