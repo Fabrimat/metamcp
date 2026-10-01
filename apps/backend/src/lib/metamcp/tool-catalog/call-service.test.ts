@@ -191,11 +191,39 @@ describe("ToolCatalogCallService", () => {
     expect(executeMcpOperation).toHaveBeenCalledOnce();
   });
 
+  it("does not enumerate an unrelated forwarded server for a direct call", async () => {
+    const f = fixture();
+    const unrelated: ListSource = {
+      ...source,
+      serverUuid: "forwarded-id",
+      serverName: "search",
+      catalogSource: undefined,
+      liveParams: {
+        name: "search",
+        type: "STDIO",
+        forward_headers: { "x-tenant": "x-tenant" },
+      } as never,
+    };
+    f.loadSources.mockResolvedValue([source, unrelated]);
+
+    await expect(
+      f.service.callTool(request, {
+        ...context,
+        clientRequestHeaders: { "x-tenant": "tenant-a" },
+      }),
+    ).resolves.toMatchObject({ content: [] });
+    expect(f.liveDiscovery).not.toHaveBeenCalled();
+    expect(executeMcpOperation).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ serverUuid: "railway-id" }),
+    );
+  });
+
   it("includes forwarded live tools in collision resolution using current headers", async () => {
     const f = fixture();
     const forwarded: ListSource = {
       ...source,
       serverUuid: "forwarded-id",
+      serverName: "railway!",
       liveParams: {
         name: "railway",
         forward_headers: { "x-tenant": "x-tenant" },

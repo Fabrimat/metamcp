@@ -110,6 +110,10 @@ type Candidate = {
 const compare = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
 
+export function toolServerPrefix(serverName: string): string {
+  return serverName.replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
 function sourceKey(source: Candidate["source"]): [string, string, string] {
   return "serverUuid" in source
     ? [source.serverUuid, source.toolUuid ?? "", source.upstreamName]
@@ -140,7 +144,7 @@ export function resolveEffectiveToolSurface(
 
   for (const source of sources) {
     // Match the proxy's sanitizeName without importing its database-backed utils.
-    const prefix = source.serverName.replace(/[^a-zA-Z0-9_-]/g, "");
+    const prefix = toolServerPrefix(source.serverName);
     const mappings = new Map(
       source.mappings.map((mapping) => [mapping.toolName, mapping]),
     );

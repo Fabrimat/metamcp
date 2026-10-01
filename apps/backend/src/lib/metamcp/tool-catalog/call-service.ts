@@ -21,6 +21,7 @@ import { CatalogUnavailableError, toolCatalogCoordinator } from "./coordinator";
 import {
   resolveEffectiveToolSurface,
   type ToolRoute,
+  toolServerPrefix,
 } from "./effective-surface";
 import {
   type ListSource,
@@ -90,8 +91,9 @@ function unknownTool(error: unknown, upstreamName: string): boolean {
 export class ToolCatalogCallService {
   constructor(private readonly deps: Dependencies) {}
 
-  /** Match list semantics: include every servable current source, excluding failed ones. */
+  /** Resolve the current sources that could expose this effective name. */
   private async currentSurface(
+    name: string,
     context: MetaMCPHandlerContext,
     requestMeta?: Record<string, unknown>,
   ) {
@@ -101,8 +103,13 @@ export class ToolCatalogCallService {
     } catch {
       throw new CatalogUnavailableError();
     }
+    // Every exposed upstream name has this exact prefix, including overrides.
+    // Keep all sources sharing it so ambiguous names still fail closed.
+    const candidates = sources.filter((source) =>
+      name.startsWith(`${toolServerPrefix(source.serverName)}__`),
+    );
     const results = await Promise.allSettled(
-      sources.map(async (source) => {
+      candidates.map(async (source) => {
         const tools = source.catalogSource
           ? (
               await this.deps.coordinator.getCatalog(source.catalogSource, {
@@ -145,6 +152,7 @@ export class ToolCatalogCallService {
     source?: ListSource;
   }> {
     const { sources, surface } = await this.currentSurface(
+      name,
       context,
       requestMeta,
     );
