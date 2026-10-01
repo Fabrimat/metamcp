@@ -153,10 +153,6 @@ export const createServer = async (
       namespaceUuid,
     );
     const startTime = performance.now();
-    const serverParams = await getMcpServers(
-      context.namespaceUuid,
-      includeInactiveServers,
-    );
     let shadowSources:
       | Awaited<ReturnType<typeof toolCatalogListService.captureLiveSources>>
       | undefined;
@@ -170,6 +166,21 @@ export const createServer = async (
         });
       }
     }
+    const fetchedServerParams = await getMcpServers(
+      context.namespaceUuid,
+      includeInactiveServers,
+    );
+    const serverParams = catalogFlags.writesEnabled
+      ? Object.fromEntries(
+          Object.entries(fetchedServerParams).map(([serverUuid, params]) => {
+            const captured = shadowSources?.get(serverUuid);
+            return [
+              serverUuid,
+              captured?.catalogSource?.params ?? captured?.liveParams ?? params,
+            ];
+          }),
+        )
+      : fetchedServerParams;
 
     // Extract forwarded headers from client request for servers that need them
     const forwardedHeadersByServer = context.clientRequestHeaders
@@ -304,10 +315,11 @@ export const createServer = async (
             `[DEBUG-TOOLS] ⏱️  Fetched ${allServerTools.length} tools from ${serverName} in ${(performance.now() - toolFetchStart).toFixed(2)}ms`,
           );
 
-          if (catalogFlags.writesEnabled && shadowSources) {
+          const capturedSource = shadowSources?.get(mcpServerUuid);
+          if (catalogFlags.writesEnabled && capturedSource?.catalogSource) {
             try {
               await toolCatalogListService.ingestLiveDiscovery(
-                shadowSources.get(mcpServerUuid),
+                capturedSource,
                 allServerTools,
               );
             } catch {

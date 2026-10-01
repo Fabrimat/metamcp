@@ -58,10 +58,6 @@ export const createOriginalListToolsHandler = (
     );
     if (catalogFlags.readsEnabled)
       return toolCatalogListService.listTools(context, request.params?._meta);
-    const serverParams = await getMcpServers(
-      context.namespaceUuid,
-      includeInactiveServers,
-    );
     let shadowSources:
       | Awaited<ReturnType<typeof toolCatalogListService.captureLiveSources>>
       | undefined;
@@ -75,6 +71,21 @@ export const createOriginalListToolsHandler = (
         });
       }
     }
+    const fetchedServerParams = await getMcpServers(
+      context.namespaceUuid,
+      includeInactiveServers,
+    );
+    const serverParams = catalogFlags.writesEnabled
+      ? Object.fromEntries(
+          Object.entries(fetchedServerParams).map(([serverUuid, params]) => {
+            const captured = shadowSources?.get(serverUuid);
+            return [
+              serverUuid,
+              captured?.catalogSource?.params ?? captured?.liveParams ?? params,
+            ];
+          }),
+        )
+      : fetchedServerParams;
     const allTools: Tool[] = [];
     await Promise.allSettled(
       Object.entries(serverParams).map(async ([serverUuid, params]) => {
@@ -125,10 +136,11 @@ export const createOriginalListToolsHandler = (
                     } while (cursor);
                     return complete;
                   })();
-              if (catalogFlags.writesEnabled && shadowSources) {
+              const capturedSource = shadowSources?.get(serverUuid);
+              if (catalogFlags.writesEnabled && capturedSource?.catalogSource) {
                 try {
                   await toolCatalogListService.ingestLiveDiscovery(
-                    shadowSources.get(serverUuid),
+                    capturedSource,
                     pages,
                   );
                 } catch {

@@ -43,9 +43,7 @@ vi.mock("../../../lib/metamcp/fetch-metamcp", () => ({
 vi.mock("../../../lib/metamcp/tool-catalog/list-service", () => ({
   toolCatalogListService: {
     listTools: vi.fn(),
-    captureLiveSources: vi.fn(
-      async () => new Map([["server", { serverUuid: "server" }]]),
-    ),
+    captureLiveSources: vi.fn(),
     ingestLiveDiscovery: vi.fn(),
   },
 }));
@@ -136,6 +134,17 @@ describe("OpenAPI executor routing", () => {
     h.getServers.mockResolvedValue({
       server: serverParams("server", "railway"),
     });
+    vi.mocked(toolCatalogListService.captureLiveSources).mockResolvedValue(
+      new Map([
+        [
+          "server",
+          {
+            serverUuid: "server",
+            catalogSource: { params: serverParams("server", "railway") },
+          },
+        ],
+      ]) as never,
+    );
   });
   it.each(["unavailable", "error"])(
     "skips an unidentified candidate when acquisition is %s",
@@ -281,7 +290,10 @@ describe("OpenAPI executor routing", () => {
         .invocationCallOrder[0],
     ).toBeLessThan(h.replacement.mock.invocationCallOrder[0]);
     expect(toolCatalogListService.ingestLiveDiscovery).toHaveBeenCalledWith(
-      { serverUuid: "server" },
+      {
+        serverUuid: "server",
+        catalogSource: { params: serverParams("server", "railway") },
+      },
       response.tools,
     );
   });
@@ -297,5 +309,48 @@ describe("OpenAPI executor routing", () => {
     });
     expect(h.getServers).not.toHaveBeenCalled();
     expect(h.acquire).not.toHaveBeenCalled();
+  });
+  it("discovers with captured revision and caller identity before shadow ingest", async () => {
+    vi.stubEnv("MCP_TOOL_CATALOG_WRITES_ENABLED", "true");
+    const capturedParams = {
+      ...serverParams("server", "railway"),
+      url: "https://caller.example/mcp",
+      oauth_user_id: "caller",
+      oauth_tokens: null,
+    };
+    vi.mocked(toolCatalogListService.captureLiveSources).mockResolvedValueOnce(
+      new Map([
+        [
+          "server",
+          { serverUuid: "server", catalogSource: { params: capturedParams } },
+        ],
+      ]) as never,
+    );
+    h.getServers.mockResolvedValue({
+      server: {
+        ...serverParams("server", "railway"),
+        url: "https://owner.example/mcp",
+        oauth_user_id: "owner",
+      },
+    });
+    await invoke("tools/list");
+    expect(executeMcpOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "tools/list",
+        params: capturedParams,
+      }),
+    );
+    expect(toolCatalogListService.ingestLiveDiscovery).toHaveBeenCalledWith(
+      { serverUuid: "server", catalogSource: { params: capturedParams } },
+      response.tools,
+    );
+  });
+  it("never shadow-ingests owner tools when caller has no catalog source", async () => {
+    vi.stubEnv("MCP_TOOL_CATALOG_WRITES_ENABLED", "true");
+    vi.mocked(toolCatalogListService.captureLiveSources).mockResolvedValueOnce(
+      new Map(),
+    );
+    await invoke("tools/list");
+    expect(toolCatalogListService.ingestLiveDiscovery).not.toHaveBeenCalled();
   });
 });
