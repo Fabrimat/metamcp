@@ -101,6 +101,7 @@ export async function createDirectHttpTransport(
     created_at: String(server.created_at),
     url: server.url,
     oauth_user_id: userId,
+    oauth_required: server.oauth_required,
     bearerToken: server.bearerToken,
   };
   const coordinator = new OAuthRefreshCoordinator({

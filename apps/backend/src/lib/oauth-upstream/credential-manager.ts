@@ -71,12 +71,21 @@ export class CredentialManager {
     allowProactiveRefresh?: boolean;
   }): Promise<PreparedCredential> {
     const { params, deadlineAt, refreshWindowMs } = input;
-    if (params.type === "STDIO" || !params.oauth_user_id)
+    const oauthRequired =
+      params.oauth_required === true ||
+      (params.oauth_required !== false && Boolean(params.oauth_credential_uuid));
+    if (params.type === "STDIO") return { params: { ...params } };
+    if (!params.oauth_user_id) {
+      if (oauthRequired) throw new OAuthExecutionError("reauthorization_required");
       return { params: { ...params } };
+    }
 
     const key = { mcp_server_uuid: params.uuid, user_id: params.oauth_user_id };
     let credential = await this.repository.findCredential(key);
-    if (!credential) return { params: { ...params } };
+    if (!credential) {
+      if (oauthRequired) throw new OAuthExecutionError("reauthorization_required");
+      return { params: { ...params } };
+    }
     this.requireAuthorized(credential);
 
     // expires_at is MetaMCP's persisted epoch-millisecond field (withExpiresAt).

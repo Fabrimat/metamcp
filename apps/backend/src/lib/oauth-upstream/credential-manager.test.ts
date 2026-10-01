@@ -135,6 +135,31 @@ describe("canonical credential preparation", () => {
     await expect(h.run()).resolves.toEqual({ params: h.params });
     expect(h.refreshCoordinator.refresh).not.toHaveBeenCalled();
   });
+  it("rejects a required OAuth server after its canonical credential is deleted", async () => {
+    const h = harness();
+    h.params.oauth_required = true;
+    h.repository.findCredential.mockResolvedValue(undefined);
+    await expect(h.run()).rejects.toMatchObject({
+      name: "OAuthExecutionError",
+      failureCode: "reauthorization_required",
+    });
+    expect(h.refreshCoordinator.refresh).not.toHaveBeenCalled();
+  });
+  it("passes through an explicitly static server with no credential", async () => {
+    const h = harness();
+    h.params.oauth_required = false;
+    h.repository.findCredential.mockResolvedValue(undefined);
+    await expect(h.run()).resolves.toEqual({ params: h.params });
+  });
+  it("rejects required OAuth without an OAuth user before transport setup", async () => {
+    const h = harness();
+    h.params.oauth_required = true;
+    h.params.oauth_user_id = undefined;
+    await expect(h.run()).rejects.toMatchObject({
+      failureCode: "reauthorization_required",
+    });
+    expect(h.repository.findCredential).not.toHaveBeenCalled();
+  });
   it("leaves STDIO outside the OAuth path", async () => {
     const h = harness();
     h.params.type = "STDIO";

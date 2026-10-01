@@ -121,6 +121,26 @@ describe("direct Inspector proxy persisted OAuth", () => {
     vi.restoreAllMocks();
   });
 
+  it("rejects a required OAuth server with no canonical session before opening transport", async () => {
+    const h = directFixture("STREAMABLE_HTTP");
+    vi.mocked(mcpServersRepository.findByUuid).mockResolvedValue({
+      uuid,
+      name: "server",
+      type: "STREAMABLE_HTTP",
+      user_id: "user-a",
+      url: "https://mcp.example/mcp",
+      headers: {},
+      oauth_required: true,
+    } as never);
+    sessions.findCredential.mockResolvedValue(undefined);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    await expect(h.create()).rejects.toMatchObject({
+      name: "OAuthExecutionError",
+      failureCode: "reauthorization_required",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it("preserves the real HTTP session and reopens its receive channel after rotation", async () => {
     const h = directFixture("STREAMABLE_HTTP");
     const requests: {
