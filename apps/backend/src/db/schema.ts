@@ -9,7 +9,9 @@ import {
 } from "@repo/zod-types";
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
+  check,
   index,
   integer,
   jsonb,
@@ -48,6 +50,13 @@ export const mcpServerErrorStatusEnum = pgEnum(
 export const mcpRequestAuditStatusEnum = pgEnum("mcp_request_audit_status", [
   "SUCCESS",
   "ERROR",
+]);
+export const toolCatalogStateEnum = pgEnum("tool_catalog_state", [
+  "fresh",
+  "stale",
+  "expired",
+  "invalidated",
+  "missing",
 ]);
 
 export const mcpServersTable = pgTable(
@@ -96,6 +105,7 @@ export const mcpServersTable = pgTable(
     user_id: text("user_id").references(() => usersTable.id, {
       onDelete: "cascade",
     }),
+    config_revision: integer("config_revision").notNull().default(0),
   },
   (table) => [
     index("mcp_servers_type_idx").on(table.type),
@@ -149,7 +159,9 @@ export const oauthSessionsTable = pgTable(
       .notNull()
       .default("PENDING"),
     token_generation: integer("token_generation").notNull().default(0),
-    auth_surface_revision: integer("auth_surface_revision").notNull().default(0),
+    auth_surface_revision: integer("auth_surface_revision")
+      .notNull()
+      .default(0),
     authorization_epoch: uuid("authorization_epoch"),
     provider_subject: text("provider_subject"),
     tokens_issued_at: timestamp("tokens_issued_at", { withTimezone: true }),
@@ -176,6 +188,12 @@ export const toolsTable = pgTable(
     uuid: uuid("uuid").primaryKey().defaultRandom(),
     name: text("name").notNull(),
     description: text("description"),
+    title: text("title"),
+    outputSchema: jsonb("output_schema").$type<Record<
+      string,
+      unknown
+    > | null>(),
+    annotations: jsonb("annotations").$type<Record<string, unknown> | null>(),
     toolSchema: jsonb("tool_schema")
       .$type<{
         type: "object";
@@ -364,6 +382,7 @@ export const namespaceServerMappingsTable = pgTable(
     status: mcpServerStatusEnum("status")
       .notNull()
       .default(McpServerStatusEnum.enum.ACTIVE),
+    config_revision: integer("config_revision").notNull().default(0),
     created_at: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -379,6 +398,69 @@ export const namespaceServerMappingsTable = pgTable(
     unique("namespace_server_mappings_unique_idx").on(
       table.namespace_uuid,
       table.mcp_server_uuid,
+    ),
+  ],
+);
+
+export const toolCatalogsTable = pgTable(
+  "tool_catalogs",
+  {
+    uuid: uuid("uuid").primaryKey().defaultRandom(),
+    user_id: text("user_id").references(() => usersTable.id, {
+      onDelete: "cascade",
+    }),
+    principal_key: text("principal_key").notNull(),
+    namespace_uuid: uuid("namespace_uuid")
+      .notNull()
+      .references(() => namespacesTable.uuid, { onDelete: "cascade" }),
+    mcp_server_uuid: uuid("mcp_server_uuid")
+      .notNull()
+      .references(() => mcpServersTable.uuid, { onDelete: "cascade" }),
+    tools: jsonb("tools").$type<
+      import("@modelcontextprotocol/sdk/types.js").Tool[] | null
+    >(),
+    state: toolCatalogStateEnum("state").notNull().default("missing"),
+    catalog_hash: text("catalog_hash"),
+    last_success_at: timestamp("last_success_at", { withTimezone: true }),
+    last_attempt_at: timestamp("last_attempt_at", { withTimezone: true }),
+    server_config_revision: text("server_config_revision").notNull(),
+    auth_surface_revision: bigint("auth_surface_revision", {
+      mode: "number",
+    }).notNull(),
+    authorization_epoch: text("authorization_epoch").notNull(),
+    credential_generation: bigint("credential_generation", {
+      mode: "number",
+    }).notNull(),
+    failure_count: integer("failure_count").notNull().default(0),
+    next_refresh_at: timestamp("next_refresh_at", { withTimezone: true }),
+    row_version: bigint("row_version", { mode: "number" }).notNull().default(0),
+    created_at: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updated_at: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique("tool_catalogs_identity_unique").on(
+      table.namespace_uuid,
+      table.mcp_server_uuid,
+      table.principal_key,
+    ),
+    index("tool_catalogs_namespace_idx").on(table.namespace_uuid),
+    index("tool_catalogs_server_idx").on(table.mcp_server_uuid),
+    index("tool_catalogs_user_idx").on(table.user_id),
+    index("tool_catalogs_namespace_state_idx").on(
+      table.namespace_uuid,
+      table.state,
+    ),
+    check(
+      "tool_catalogs_payload_state_check",
+      sql`(
+      (state = 'missing' AND tools IS NULL AND last_success_at IS NULL) OR
+      (state IN ('fresh','stale','expired') AND tools IS NOT NULL AND last_success_at IS NOT NULL) OR
+      state = 'invalidated'
+    )`,
     ),
   ],
 );
