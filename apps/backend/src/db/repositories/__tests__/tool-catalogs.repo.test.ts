@@ -142,7 +142,8 @@ describe("ToolCatalogRepository", () => {
 
   it("records failure without replacing the successful payload", async () => {
     await repo.replaceCompleteCatalog(key, [toolV1], "hash-a", metadata, now);
-    await repo.recordFailure(key, later, nextRefreshAt);
+    const attempt = await repo.recordAttempt(key, metadata, later);
+    await repo.recordFailure(key, later, nextRefreshAt, attempt.row_version);
     expect(await repo.findByKey(key)).toMatchObject({
       tools: [toolV1],
       catalog_hash: "hash-a",
@@ -151,8 +152,43 @@ describe("ToolCatalogRepository", () => {
     });
   });
 
+  it("ignores a late failure after a complete replacement", async () => {
+    await repo.replaceCompleteCatalog(key, [toolV1], "hash-a", metadata, now);
+    const attempt = await repo.recordAttempt(key, metadata, later);
+    const completedAt = new Date(later.getTime() + 60_000);
+    await repo.replaceCompleteCatalog(
+      key,
+      [toolV2],
+      "hash-b",
+      metadata,
+      completedAt,
+    );
+
+    const applied = await repo.recordFailure(
+      key,
+      later,
+      nextRefreshAt,
+      attempt.row_version,
+    );
+    expect(await repo.findByKey(key)).toMatchObject({
+      tools: [toolV2],
+      catalog_hash: "hash-b",
+      failure_count: 0,
+      next_refresh_at: null,
+      last_attempt_at: completedAt,
+    });
+    expect(applied).toBe(false);
+  });
+
   it("compare-and-set state cannot overwrite a concurrent replacement or invalidation", async () => {
-    await repo.replaceCompleteCatalog(key, [toolV1], "hash-old", metadata, now);
+    const original = await repo.replaceCompleteCatalog(
+      key,
+      [toolV1],
+      "hash-old",
+      metadata,
+      now,
+    );
+    if (!original) throw new Error("initial catalog insert failed");
     await repo.replaceCompleteCatalog(
       key,
       [toolV2],
@@ -160,14 +196,57 @@ describe("ToolCatalogRepository", () => {
       metadata,
       later,
     );
-    await repo.updateDerivedState(key, "hash-old", "expired");
+    await repo.updateDerivedState(
+      key,
+      "hash-old",
+      "expired",
+      original.row_version,
+    );
     expect(await repo.findByKey(key)).toMatchObject({
       state: "fresh",
       catalog_hash: "hash-new",
     });
     await repo.invalidateByKey(key);
-    await repo.updateDerivedState(key, "hash-new", "stale");
+    const invalidated = await repo.findByKey(key);
+    if (!invalidated) throw new Error("catalog invalidation failed");
+    await repo.updateDerivedState(
+      key,
+      "hash-new",
+      "stale",
+      invalidated.row_version,
+    );
     expect((await repo.findByKey(key))?.state).toBe("invalidated");
+  });
+
+  it("cannot derive stale state from an older same-hash success", async () => {
+    const original = await repo.replaceCompleteCatalog(
+      key,
+      [toolV1],
+      "same-hash",
+      metadata,
+      now,
+    );
+    if (!original) throw new Error("initial catalog insert failed");
+    await repo.replaceCompleteCatalog(
+      key,
+      [toolV1],
+      "same-hash",
+      metadata,
+      later,
+    );
+
+    const applied = await repo.updateDerivedState(
+      key,
+      "same-hash",
+      "expired",
+      original.row_version,
+    );
+    expect(await repo.findByKey(key)).toMatchObject({
+      state: "fresh",
+      catalog_hash: "same-hash",
+      last_success_at: later,
+    });
+    expect(applied).toBe(false);
   });
 
   it("conditional complete replacement rejects a late discovery after invalidation", async () => {

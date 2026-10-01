@@ -144,8 +144,9 @@ export class ToolCatalogRepository {
     key: ToolCatalogKey,
     attemptedAt: Date,
     nextRefreshAt: Date,
-  ): Promise<void> {
-    await this.database
+    expectedRowVersion: number,
+  ): Promise<boolean> {
+    const rows = await this.database
       .update(toolCatalogsTable)
       .set({
         last_attempt_at: attemptedAt,
@@ -154,24 +155,38 @@ export class ToolCatalogRepository {
         updated_at: attemptedAt,
         row_version: sql`${toolCatalogsTable.row_version} + 1`,
       })
-      .where(identity(key));
+      .where(
+        and(
+          identity(key),
+          eq(toolCatalogsTable.row_version, expectedRowVersion),
+        ),
+      )
+      .returning({ uuid: toolCatalogsTable.uuid });
+    return rows.length > 0;
   }
 
   async updateDerivedState(
     key: ToolCatalogKey,
     expectedCatalogHash: string,
     state: "stale" | "expired",
-  ): Promise<void> {
-    await this.database
+    expectedRowVersion: number,
+  ): Promise<boolean> {
+    const rows = await this.database
       .update(toolCatalogsTable)
-      .set({ state })
+      .set({
+        state,
+        row_version: sql`${toolCatalogsTable.row_version} + 1`,
+      })
       .where(
         and(
           identity(key),
           eq(toolCatalogsTable.catalog_hash, expectedCatalogHash),
+          eq(toolCatalogsTable.row_version, expectedRowVersion),
           ne(toolCatalogsTable.state, "invalidated"),
         ),
-      );
+      )
+      .returning({ uuid: toolCatalogsTable.uuid });
+    return rows.length > 0;
   }
 
   private async invalidate(where: SQL | undefined): Promise<void> {
