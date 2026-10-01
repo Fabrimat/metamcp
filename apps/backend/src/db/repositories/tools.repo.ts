@@ -31,11 +31,11 @@ export class ToolsRepository {
     // Format tools for database insertion
     const toolsToInsert = input.tools.map((tool) => ({
       name: tool.name,
-      description: tool.description || "",
-      toolSchema: {
-        type: "object" as const,
-        ...tool.inputSchema,
-      },
+      title: tool.title ?? null,
+      description: tool.description ?? null,
+      toolSchema: { ...tool.inputSchema, type: "object" as const },
+      outputSchema: tool.outputSchema ?? null,
+      annotations: tool.annotations ?? null,
       mcp_server_uuid: input.mcpServerUuid,
     }));
 
@@ -46,8 +46,11 @@ export class ToolsRepository {
       .onConflictDoUpdate({
         target: [toolsTable.mcp_server_uuid, toolsTable.name],
         set: {
+          title: sql`excluded.title`,
           description: sql`excluded.description`,
           toolSchema: sql`excluded.tool_schema`,
+          outputSchema: sql`excluded.output_schema`,
+          annotations: sql`excluded.annotations`,
           updated_at: new Date(),
         },
       })

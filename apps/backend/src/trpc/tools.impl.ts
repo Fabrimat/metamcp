@@ -10,7 +10,6 @@ import logger from "@/utils/logger";
 
 import { toolsRepository } from "../db/repositories";
 import { ToolsSerializer } from "../db/serializers";
-import { toolsSyncCache } from "../lib/metamcp/tools-sync-cache";
 
 export const toolsImplementations = {
   getByMcpServerUuid: async (
@@ -68,56 +67,17 @@ export const toolsImplementations = {
     }
   },
 
-  /**
-   * Smart sync with hash-check and cleanup
-   * Only syncs if tools have actually changed (performance optimized)
-   */
+  /** Sync a complete administrative tool list, including an empty list. */
   sync: async (
     input: z.infer<typeof CreateToolRequestSchema>,
   ): Promise<z.infer<typeof CreateToolResponseSchema>> => {
     try {
-      if (!input.tools || input.tools.length === 0) {
-        return {
-          success: true as const,
-          count: 0,
-          message: "No tools to sync",
-        };
-      }
-
-      // Check if tools changed using hash
-      const toolNames = input.tools.map((tool) => tool.name);
-      const hasChanged = toolsSyncCache.hasChanged(
-        input.mcpServerUuid,
-        toolNames,
-      );
-
-      if (hasChanged) {
-        // Update cache
-        toolsSyncCache.update(input.mcpServerUuid, toolNames);
-
-        // Perform sync with cleanup
-        const { upserted, deleted } = await toolsRepository.syncTools({
-          tools: input.tools,
-          mcpServerUuid: input.mcpServerUuid,
-        });
-
-        const message =
-          deleted.length > 0
-            ? `Successfully synced ${upserted.length} tools (removed ${deleted.length} obsolete)`
-            : `Successfully synced ${upserted.length} tools`;
-
-        return {
-          success: true as const,
-          count: upserted.length,
-          message,
-        };
-      } else {
-        return {
-          success: true as const,
-          count: input.tools.length,
-          message: "Tools unchanged, skipped sync",
-        };
-      }
+      const { upserted, deleted } = await toolsRepository.syncTools(input);
+      const message =
+        deleted.length > 0
+          ? `Successfully synced ${upserted.length} tools (removed ${deleted.length} obsolete)`
+          : `Successfully synced ${upserted.length} tools`;
+      return { success: true as const, count: upserted.length, message };
     } catch (error) {
       console.error("Error syncing tools to database:", error);
       return {

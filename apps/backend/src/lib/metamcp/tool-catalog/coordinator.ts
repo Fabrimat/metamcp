@@ -6,6 +6,8 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { ServerParameters } from "@repo/zod-types";
 
+import logger from "@/utils/logger";
+
 import { pool } from "../../../db";
 import {
   type CatalogRevisionMetadata,
@@ -17,6 +19,7 @@ import type { CanonicalAuthorizationSnapshot } from "../../oauth-upstream/creden
 import { executeMcpOperation } from "../operation-executor";
 import { resolveToolCatalogConfig, type ToolCatalogConfig } from "./config";
 import { discoverCompleteToolCatalog } from "./discovery";
+import { legacyToolProjection } from "./legacy-projection";
 import {
   type CatalogAuthMode,
   type CatalogEligibility,
@@ -365,6 +368,14 @@ export class ToolCatalogCoordinator {
           attempted.row_version,
         );
         if (!committed) throw new CatalogUnavailableError();
+        void legacyToolProjection
+          .enqueue(source.key.mcpServerUuid, tools)
+          .catch(() => {
+            logger.error("Administrative tool projection failed", {
+              namespaceUuid: source.key.namespaceUuid,
+              serverUuid: source.key.mcpServerUuid,
+            });
+          });
         return {
           tools,
           catalogHash,

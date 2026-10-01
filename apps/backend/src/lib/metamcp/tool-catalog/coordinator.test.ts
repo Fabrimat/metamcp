@@ -6,6 +6,13 @@ vi.mock("../../../db/repositories/tool-catalogs.repo", () => ({
   toolCatalogsRepository: {},
 }));
 vi.mock("../operation-executor", () => ({ executeMcpOperation: vi.fn() }));
+vi.mock("./legacy-projection", () => ({
+  legacyToolProjection: {
+    enqueue: vi.fn(async () => undefined),
+    flush: vi.fn(),
+  },
+}));
+vi.mock("@/utils/logger", () => ({ default: { error: vi.fn() } }));
 
 import type { DatabaseToolCatalog } from "../../../db/repositories/tool-catalogs.repo";
 import { executeMcpOperation } from "../operation-executor";
@@ -15,6 +22,7 @@ import {
   CatalogUnavailableError,
   ToolCatalogCoordinator,
 } from "./coordinator";
+import { legacyToolProjection } from "./legacy-projection";
 import { hashCompleteTools } from "./revision";
 
 const tools: Tool[] = [{ name: "a", inputSchema: { type: "object" } }];
@@ -153,6 +161,34 @@ afterEach(() => {
 });
 
 describe("catalog coordinator", () => {
+  it("projects one successful complete discovery after commit", async () => {
+    const f = setup();
+    await f.coordinator.forceRefresh(f.source);
+    expect(f.repository.replaceCompleteCatalog).toHaveBeenCalledOnce();
+    expect(legacyToolProjection.enqueue).toHaveBeenCalledExactlyOnceWith(
+      "s",
+      tools,
+    );
+  });
+  it("does not project a failed commit", async () => {
+    const f = setup();
+    f.repository.replaceCompleteCatalog.mockResolvedValueOnce(undefined);
+    await expect(f.coordinator.forceRefresh(f.source)).rejects.toBeInstanceOf(
+      CatalogUnavailableError,
+    );
+    expect(legacyToolProjection.enqueue).not.toHaveBeenCalled();
+  });
+  it("keeps a committed catalog valid when projection fails", async () => {
+    const f = setup();
+    vi.mocked(legacyToolProjection.enqueue).mockRejectedValueOnce(
+      new Error("projection failed"),
+    );
+    await expect(f.coordinator.forceRefresh(f.source)).resolves.toMatchObject({
+      tools,
+    });
+    await Promise.resolve();
+    expect(f.repository.recordFailure).not.toHaveBeenCalled();
+  });
   it("serves fresh and successful empty without upstream I/O", async () => {
     const f = setup(0);
     f.setRow({ ...existingRow(f), tools: [] });

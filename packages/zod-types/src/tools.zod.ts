@@ -10,11 +10,13 @@ export const ToolSchema = z.object({
   name: z.string(),
   title: z.string().nullable().optional(),
   description: z.string().nullable(),
-  toolSchema: z.object({
-    type: z.literal("object"),
-    properties: z.record(z.string(), z.any()).optional(),
-    required: z.array(z.string()).optional(),
-  }),
+  toolSchema: z
+    .object({
+      type: z.literal("object"),
+    })
+    .catchall(z.unknown()),
+  outputSchema: z.record(z.string(), z.unknown()).nullable().optional(),
+  annotations: z.record(z.string(), z.unknown()).nullable().optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
   mcp_server_uuid: z.string().uuid(),
@@ -34,19 +36,18 @@ export const GetToolsByMcpServerUuidResponseSchema = z.object({
 });
 
 // Save tools to database
+export const ProjectedToolSchema = z.object({
+  name: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  inputSchema: z.record(z.string(), z.unknown()),
+  outputSchema: z.record(z.string(), z.unknown()).optional(),
+  annotations: z.record(z.string(), z.unknown()).optional(),
+});
+
 export const CreateToolRequestSchema = z.object({
   mcpServerUuid: z.string().uuid(),
-  tools: z.array(
-    z.object({
-      name: z.string(),
-      description: z.string().optional(),
-      inputSchema: z.object({
-        type: z.literal("object").optional(),
-        properties: z.record(z.string(), z.any()).optional(),
-        required: z.array(z.string()).optional(),
-      }),
-    }),
-  ),
+  tools: z.array(ProjectedToolSchema),
 });
 
 export const CreateToolResponseSchema = z.object({
@@ -70,28 +71,16 @@ export type CreateToolResponse = z.infer<typeof CreateToolResponseSchema>;
 // Repository-specific schemas
 export const ToolCreateInputSchema = z.object({
   name: z.string(),
+  title: z.string().nullable().optional(),
   description: z.string().nullable().optional(),
-  toolSchema: z.object({
-    type: z.literal("object"),
-    properties: z.record(z.string(), z.any()).optional(),
-    required: z.array(z.string()).optional(),
-  }),
+  toolSchema: z.object({ type: z.literal("object") }).catchall(z.unknown()),
+  outputSchema: z.record(z.string(), z.unknown()).nullable().optional(),
+  annotations: z.record(z.string(), z.unknown()).nullable().optional(),
   mcp_server_uuid: z.string(),
 });
 
 export const ToolUpsertInputSchema = z.object({
-  tools: z.array(
-    z.object({
-      name: z.string(),
-      description: z.string().nullable().optional(),
-      inputSchema: z
-        .object({
-          properties: z.record(z.string(), z.any()).optional(),
-          required: z.array(z.string()).optional(),
-        })
-        .optional(),
-    }),
-  ),
+  tools: z.array(ProjectedToolSchema),
   mcpServerUuid: z.string(),
 });
 
@@ -104,11 +93,9 @@ export const DatabaseToolSchema = z.object({
   name: z.string(),
   title: z.string().nullable().optional(),
   description: z.string().nullable(),
-  toolSchema: z.object({
-    type: z.literal("object"),
-    properties: z.record(z.string(), z.any()).optional(),
-    required: z.array(z.string()).optional(),
-  }),
+  toolSchema: z.object({ type: z.literal("object") }).catchall(z.unknown()),
+  outputSchema: z.record(z.string(), z.unknown()).nullable().optional(),
+  annotations: z.record(z.string(), z.unknown()).nullable().optional(),
   created_at: z.date(),
   updated_at: z.date(),
   mcp_server_uuid: z.string(),
