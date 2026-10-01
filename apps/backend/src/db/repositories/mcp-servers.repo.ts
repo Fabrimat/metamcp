@@ -138,6 +138,20 @@ export class McpServersRepository {
     return server;
   }
 
+  /** Read the current row under a transaction lock before changing its auth surface. */
+  async findByUuidForUpdate(
+    uuid: string,
+    executor: Pick<typeof db, "select">,
+  ): Promise<DatabaseMcpServer | undefined> {
+    const [server] = await executor
+      .select()
+      .from(mcpServersTable)
+      .where(eq(mcpServersTable.uuid, uuid))
+      .for("update")
+      .limit(1);
+    return server;
+  }
+
   async findByName(name: string): Promise<DatabaseMcpServer | undefined> {
     const [server] = await db
       .select()

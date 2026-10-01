@@ -14,6 +14,7 @@ vi.mock("../db/repositories", () => ({
   mcpServersRepository: {
     create: vi.fn(),
     findByUuid: vi.fn(),
+    findByUuidForUpdate: vi.fn(),
     update: vi.fn(),
   },
   namespaceMappingsRepository: { findNamespacesByServerUuid: vi.fn() },
@@ -63,6 +64,10 @@ describe("durable server OAuth marker", () => {
     vi.mocked(
       namespaceMappingsRepository.findNamespacesByServerUuid,
     ).mockResolvedValue([]);
+    vi.mocked(mcpServersRepository.findByUuidForUpdate).mockResolvedValue({
+      ...baseServer,
+      oauth_required: true,
+    } as never);
   });
 
   it("defaults new static servers to false and marks supplied OAuth configuration", async () => {

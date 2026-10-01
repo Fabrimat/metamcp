@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   findByUuid: vi.fn(),
+  findByUuidForUpdate: vi.fn(),
   update: vi.fn(),
   deleteByUuid: vi.fn(),
   findNamespacesByServerUuid: vi.fn(),
@@ -15,6 +16,7 @@ vi.mock("../db", () => ({ db: { transaction: mocks.transaction } }));
 vi.mock("../db/repositories", () => ({
   mcpServersRepository: {
     findByUuid: mocks.findByUuid,
+    findByUuidForUpdate: mocks.findByUuidForUpdate,
     update: mocks.update,
     deleteByUuid: mocks.deleteByUuid,
   },
@@ -58,7 +60,10 @@ vi.mock("../lib/metamcp/utils", () => ({
   convertDbServerToParams: vi.fn(async () => null),
 }));
 vi.mock("./pre-registered-oauth", () => ({
-  hasOAuthAuthSurfaceChanged: vi.fn(() => true),
+  hasOAuthAuthSurfaceChanged: vi.fn(
+    (before: { bearerToken: string }, after: { bearerToken: string }) =>
+      before.bearerToken !== after.bearerToken,
+  ),
   persistPreRegisteredOAuthClient: vi.fn(async () => undefined),
 }));
 vi.mock("@/utils/logger", () => ({
@@ -83,6 +88,7 @@ const server = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.findByUuid.mockResolvedValue(server);
+  mocks.findByUuidForUpdate.mockResolvedValue(server);
   mocks.update.mockResolvedValue({ ...server, bearerToken: "1" });
   mocks.deleteByUuid.mockResolvedValue(server);
   mocks.findNamespacesByServerUuid.mockResolvedValue([namespaceUuid]);
@@ -94,6 +100,47 @@ beforeEach(() => {
 });
 
 describe("server catalog mutation hooks", () => {
+  it("uses the locked current row when a concurrent update changed the authentication surface", async () => {
+    const concurrentServer = {
+      ...server,
+      bearerToken: "1",
+      redirect_uri: "http://127.0.0.1:4001/callback",
+      oauth_required: true,
+    };
+    mocks.findByUuid.mockResolvedValue(server);
+    mocks.findByUuidForUpdate.mockResolvedValue(concurrentServer);
+    mocks.update.mockResolvedValue({ ...concurrentServer, bearerToken: "0" });
+
+    const response = await mcpServersImplementations.update(
+      {
+        uuid: serverUuid,
+        name: "railway",
+        type: "STREAMABLE_HTTP",
+        bearerToken: "0",
+        oauth_client_info: { client_id: "current-client" },
+      },
+      "owner",
+    );
+
+    expect(response.success).toBe(true);
+    expect(mocks.findByUuidForUpdate).toHaveBeenCalledWith(serverUuid, tx);
+    expect(mocks.update).toHaveBeenCalledWith(
+      expect.objectContaining({ oauth_required: true }),
+      tx,
+    );
+    expect(mocks.bumpAuthSurfaceForServer).toHaveBeenCalledWith(serverUuid, tx);
+    const { persistPreRegisteredOAuthClient } =
+      await import("./pre-registered-oauth");
+    expect(persistPreRegisteredOAuthClient).toHaveBeenCalledWith(
+      serverUuid,
+      "owner",
+      expect.anything(),
+      expect.anything(),
+      concurrentServer.redirect_uri,
+      tx,
+    );
+  });
+
   it("emits for affected namespaces only after a successful cascade delete", async () => {
     const response = await mcpServersImplementations.delete(
       { uuid: serverUuid },

@@ -408,14 +408,21 @@ export const mcpServersImplementations = {
         };
       }
 
-      // Determine user ownership based on input.user_id or keep existing ownership
-      const effectiveUserId =
-        input.user_id !== undefined ? input.user_id : server.user_id;
-
       const { oauth_client_info: oauthClientInfo, ...serverInput } = input;
 
       const { updatedServer, affectedNamespaceUuids } = await db.transaction(
         async (tx) => {
+          const currentServer = await mcpServersRepository.findByUuidForUpdate(
+            input.uuid,
+            tx,
+          );
+          if (!currentServer) throw new Error("MCP server not found");
+          if (currentServer.user_id && currentServer.user_id !== userId)
+            throw new Error(
+              "Access denied: You can only update servers you own",
+            );
+          const effectiveUserId =
+            input.user_id !== undefined ? input.user_id : currentServer.user_id;
           const updatedServer = await mcpServersRepository.update(
             {
               ...serverInput,
@@ -424,14 +431,14 @@ export const mcpServersImplementations = {
                 redirect_uri: oauthClientInfo?.redirect_uri?.trim() || null,
               }),
               oauth_required:
-                server.oauth_required || oauthClientInfo !== undefined,
+                currentServer.oauth_required || oauthClientInfo !== undefined,
               user_id: effectiveUserId,
             },
             tx,
           );
           if (!updatedServer) throw new Error("MCP server not found");
 
-          if (hasOAuthAuthSurfaceChanged(server, updatedServer)) {
+          if (hasOAuthAuthSurfaceChanged(currentServer, updatedServer)) {
             await oauthSessionsRepository.bumpAuthSurfaceForServer(
               updatedServer.uuid,
               tx,
@@ -443,7 +450,7 @@ export const mcpServersImplementations = {
               userId,
               oauthClientInfo,
               oauthSessionsRepository,
-              server.redirect_uri,
+              currentServer.redirect_uri,
               tx,
             );
           }
