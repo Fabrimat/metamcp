@@ -506,6 +506,7 @@ export const McpServerSchema = z.object({
   // isValidLoopbackRedirectUri above. Null when unset (falls back to the
   // APP_URL-derived MetaMCP callback).
   redirect_uri: z.string().nullable(),
+  oauth_required: z.boolean(),
 });
 
 export const CreateMcpServerResponseSchema = z.object({
@@ -723,6 +724,7 @@ export const McpServerCreateInputSchema = z.object({
   forward_headers: ForwardHeadersRecordSchema,
   user_id: z.string().nullable().optional(),
   redirect_uri: z.string().nullable().optional(),
+  oauth_required: z.boolean().optional(),
 });
 
 export const McpServerUpdateInputSchema = z.object({
@@ -749,6 +751,7 @@ export const McpServerUpdateInputSchema = z.object({
   forward_headers: ForwardHeadersRecordSchema,
   user_id: z.string().nullable().optional(),
   redirect_uri: z.string().nullable().optional(),
+  oauth_required: z.boolean().optional(),
 });
 
 export type McpServerCreateInput = z.infer<typeof McpServerCreateInputSchema>;
@@ -771,6 +774,7 @@ export const DatabaseMcpServerSchema = z.object({
   forward_headers: z.record(z.string(), z.string()),
   user_id: z.string().nullable(),
   redirect_uri: z.string().nullable(),
+  oauth_required: z.boolean(),
 });
 
 export type DatabaseMcpServer = z.infer<typeof DatabaseMcpServerSchema>;

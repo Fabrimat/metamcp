@@ -208,6 +208,7 @@ export class NamespacesRepository {
         created_at: mcpServersTable.created_at,
         user_id: mcpServersTable.user_id,
         redirect_uri: mcpServersTable.redirect_uri,
+        oauth_required: mcpServersTable.oauth_required,
         status: namespaceServerMappingsTable.status,
       })
       .from(mcpServersTable)
@@ -234,6 +235,7 @@ export class NamespacesRepository {
       created_at: server.created_at,
       user_id: server.user_id,
       redirect_uri: server.redirect_uri,
+      oauth_required: server.oauth_required,
       status: server.status,
     }));
 

@@ -51,6 +51,7 @@ export class NamespacesSerializer {
         created_at: server.created_at.toISOString(),
         user_id: server.user_id,
         redirect_uri: server.redirect_uri,
+        oauth_required: server.oauth_required,
         status: server.status,
       })),
     };

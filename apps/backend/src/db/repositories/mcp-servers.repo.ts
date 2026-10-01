@@ -4,7 +4,7 @@ import {
   McpServerErrorStatusEnum,
   McpServerUpdateInput,
 } from "@repo/zod-types";
-import { and, desc, eq, isNull, or } from "drizzle-orm";
+import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { DatabaseError } from "pg";
 import { z } from "zod";
 
@@ -65,6 +65,13 @@ function handleDatabaseError(
 }
 
 export class McpServersRepository {
+  async markOAuthRequired(uuid: string): Promise<void> {
+    await db
+      .update(mcpServersTable)
+      .set({ oauth_required: true })
+      .where(eq(mcpServersTable.uuid, uuid));
+  }
+
   async create(input: McpServerCreateInput): Promise<DatabaseMcpServer> {
     try {
       const [createdServer] = await db
@@ -175,7 +182,11 @@ export class McpServersRepository {
     try {
       const [updatedServer] = await db
         .update(mcpServersTable)
-        .set(updateData)
+        .set({
+          ...updateData,
+          // Preserve a concurrent OAuth discovery/authorization marker.
+          oauth_required: sql`${mcpServersTable.oauth_required} OR ${updateData.oauth_required ?? false}`,
+        })
         .where(eq(mcpServersTable.uuid, uuid))
         .returning();
 

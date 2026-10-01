@@ -274,6 +274,7 @@ export const oauthImplementations = {
         };
       }
 
+      await mcpServersRepository.markOAuthRequired(input.mcp_server_uuid);
       const session = await oauthSessionsRepository.upsert({
         mcp_server_uuid: input.mcp_server_uuid,
         user_id: userId,
@@ -731,6 +732,7 @@ export const oauthImplementations = {
         : undefined;
 
     try {
+      await mcpServersRepository.markOAuthRequired(input.mcp_server_uuid);
       const result = await auth(provider, { serverUrl, scope });
       if (result !== "REDIRECT" || !provider.authorizationUrl) {
         // auth() only resolves 'AUTHORIZED' when tokens() returns a value

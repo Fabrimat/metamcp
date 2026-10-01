@@ -32,6 +32,7 @@ vi.mock("../db/repositories", () => ({
   },
   mcpServersRepository: {
     findByUuid: vi.fn(),
+    markOAuthRequired: vi.fn(),
   },
 }));
 
@@ -2191,6 +2192,10 @@ describe("oauthImplementations.startAuthorization", () => {
       USER_ID,
     );
     expect(result.success).toBe(true);
+    const { mcpServersRepository } = await import("../db/repositories");
+    expect(mcpServersRepository.markOAuthRequired).toHaveBeenCalledWith(
+      SERVER_UUID,
+    );
     if (!result.success) throw new Error("unreachable");
     const url = new URL(result.data.authorization_url);
     expect(url.searchParams.get("scope")?.split(" ")).toEqual([

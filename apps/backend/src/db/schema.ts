@@ -102,6 +102,8 @@ export const mcpServersTable = pgTable(
     // means "use MetaMCP's own APP_URL-derived callback" (today's
     // behaviour).
     redirect_uri: text("redirect_uri"),
+    // Historical OAuth use survives deletion of credentials and registrations.
+    oauth_required: boolean("oauth_required").notNull().default(false),
     user_id: text("user_id").references(() => usersTable.id, {
       onDelete: "cascade",
     }),

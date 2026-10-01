@@ -23,6 +23,7 @@ export const ServerParametersSchema = z.object({
   oauth_credential_uuid: z.string().uuid().optional(),
   oauth_token_generation: z.number().int().nonnegative().optional(),
   oauth_authorization_state: OAuthAuthorizationStateSchema.optional(),
+  oauth_required: z.boolean().optional(),
   bearerToken: z.string().nullable().optional(),
   headers: z.record(z.string(), z.string()).nullable().optional(),
   forward_headers: z.record(z.string(), z.string()).optional(),

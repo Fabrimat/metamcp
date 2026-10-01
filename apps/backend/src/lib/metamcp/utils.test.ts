@@ -36,6 +36,7 @@ const DB_SERVER: DatabaseMcpServer = {
   forward_headers: {},
   user_id: "user-1",
   redirect_uri: null,
+  oauth_required: false,
 };
 
 describe("convertDbServerToParams — expires_at must survive into ServerParameters.oauth_tokens", () => {
@@ -96,6 +97,16 @@ describe("convertDbServerToParams — direct-server OAuth principal", () => {
     );
     expect(params?.oauth_user_id).toBe("user-1");
     expect(params?.oauth_tokens?.access_token).toBe("PRIVATE_TOKEN");
+  });
+
+  it("carries the durable OAuth marker without a current session", async () => {
+    findByMcpServerAndUser.mockResolvedValue(undefined);
+    const params = await convertDbServerToParams({
+      ...DB_SERVER,
+      oauth_required: true,
+    });
+    expect(params?.oauth_required).toBe(true);
+    expect(params?.oauth_tokens).toBeNull();
   });
 
   it("does not guess a principal or load OAuth tokens for a public server without a caller principal", async () => {

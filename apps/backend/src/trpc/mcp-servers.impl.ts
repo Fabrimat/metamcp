@@ -52,6 +52,7 @@ export const mcpServersImplementations = {
         // client_information when client_id is set, which would silently
         // drop a redirect_uri-only override for DCR-only upstreams).
         redirect_uri: oauthClientInfo?.redirect_uri?.trim() || null,
+        oauth_required: oauthClientInfo !== undefined,
         user_id: effectiveUserId,
       });
 
@@ -416,6 +417,7 @@ export const mcpServersImplementations = {
         ...(oauthClientInfo !== undefined && {
           redirect_uri: oauthClientInfo?.redirect_uri?.trim() || null,
         }),
+        oauth_required: server.oauth_required || oauthClientInfo !== undefined,
         user_id: effectiveUserId,
       });
 

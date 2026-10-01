@@ -127,6 +127,7 @@ export async function convertDbServerToParams(
       stderr: "inherit" as const,
       oauth_tokens: oauthTokens,
       oauth_user_id: oauthUserId,
+      oauth_required: server.oauth_required,
       bearerToken: server.bearerToken,
       headers: server.headers || {},
       forward_headers: server.forward_headers || {},

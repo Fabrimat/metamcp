@@ -28,7 +28,11 @@ vi.mock("../../db/repositories/oauth-sessions.repo", () => ({
   oauthSessionsRepository: sessions,
 }));
 vi.mock("../../db/repositories", () => ({
-  mcpServersRepository: { findByUuid: vi.fn(), findAll: vi.fn() },
+  mcpServersRepository: {
+    findByUuid: vi.fn(),
+    findAll: vi.fn(),
+    markOAuthRequired: vi.fn(),
+  },
   oauthSessionsRepository: sessions,
 }));
 vi.mock("../../middleware/better-auth-mcp.middleware", () => ({

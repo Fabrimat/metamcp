@@ -306,6 +306,7 @@ export const DatabaseNamespaceServerSchema = z.object({
   created_at: z.date(),
   user_id: z.string().nullable(),
   redirect_uri: z.string().nullable(),
+  oauth_required: z.boolean(),
   status: McpServerStatusEnum,
   error_status: McpServerErrorStatusEnum.optional(),
 });

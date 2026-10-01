@@ -18,6 +18,7 @@ export class McpServersSerializer {
       forward_headers: dbServer.forward_headers,
       user_id: dbServer.user_id,
       redirect_uri: dbServer.redirect_uri,
+      oauth_required: dbServer.oauth_required,
     };
   }
 
