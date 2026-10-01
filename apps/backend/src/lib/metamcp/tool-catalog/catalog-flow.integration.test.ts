@@ -9,6 +9,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -17,13 +18,80 @@ import {
   vi,
 } from "vitest";
 
-// This suite requires a disposable PostgreSQL database. Never use DATABASE_URL.
+const transport = vi.hoisted(() => ({
+  request: vi.fn(),
+  prepare: vi.fn(),
+  onPrepared: vi.fn(),
+}));
+
+// Opt in only with a disposable local PostgreSQL endpoint, never DATABASE_URL.
 // eslint-disable-next-line turbo/no-undeclared-env-vars
 const databaseUrl = process.env.CATALOG_FLOW_TEST_DATABASE_URL;
+if (databaseUrl) {
+  const candidate = new URL(databaseUrl);
+  if (
+    !["postgres:", "postgresql:"].includes(candidate.protocol) ||
+    !["localhost", "127.0.0.1", "[::1]"].includes(candidate.hostname) ||
+    !/(?:test|disposable|catalog_flow)/i.test(candidate.pathname) ||
+    ["postgres", "template0", "template1"].includes(
+      candidate.pathname.slice(1).toLowerCase(),
+    )
+  ) {
+    throw new Error(
+      "CATALOG_FLOW_TEST_DATABASE_URL must point to a local disposable test database",
+    );
+  }
+  if (process.env.DATABASE_URL) {
+    const production = new URL(process.env.DATABASE_URL);
+    const identity = (url: URL) =>
+      `${url.hostname.toLowerCase()}:${url.port || "5432"}${url.pathname.toLowerCase()}`;
+    if (identity(candidate) === identity(production))
+      throw new Error(
+        "CATALOG_FLOW_TEST_DATABASE_URL must differ from DATABASE_URL",
+      );
+  }
+}
 const schema = `catalog_flow_${randomUUID().replaceAll("-", "")}`;
 
 vi.mock("../../../db", () => ({ db: {}, pool: {} }));
-vi.mock("../operation-executor", () => ({ executeMcpOperation: vi.fn() }));
+vi.mock("../mcp-server-pool", () => ({
+  mcpServerPool: {
+    withConnectionModeLease: async (
+      _serverUuid: string,
+      _userId: string | undefined,
+      _mode: string,
+      task: () => Promise<unknown>,
+    ) => task(),
+    evictIncompatibleConnectionsForKey: async () => undefined,
+    getLegacySession: async () => ({
+      client: { request: transport.request },
+      cleanup: async () => undefined,
+    }),
+    getCredentialAwareSession: async (
+      _sessionId: string,
+      _serverUuid: string,
+      params: unknown,
+    ) => {
+      const prepared = await transport.prepare(params);
+      transport.onPrepared(prepared);
+      return {
+        client: {
+          request: (...args: unknown[]) =>
+            transport.request(
+              args[0],
+              prepared.params?.oauth_tokens?.access_token,
+            ),
+        },
+        credentialUuid: prepared.credentialUuid,
+        tokenGeneration: prepared.tokenGeneration,
+        oauthUserId: (params as { oauth_user_id?: string }).oauth_user_id,
+        cleanup: async () => undefined,
+      };
+    },
+    invalidateCredentialConnections: async () => undefined,
+    discardConnection: async () => undefined,
+  },
+}));
 vi.mock("./legacy-projection", () => ({
   legacyToolProjection: { enqueue: vi.fn(async () => undefined) },
 }));
@@ -70,6 +138,8 @@ type Upstream = {
   pages: Tool[][];
   offline: boolean;
   requests: string[];
+  authorizations: Array<string | undefined>;
+  requiredAccessToken?: string;
   callError?: Error;
 };
 
@@ -238,36 +308,48 @@ describe.skipIf(!databaseUrl)(
     )`);
     });
     beforeEach(async () => {
+      vi.unstubAllEnvs();
+      vi.stubEnv("MCP_OAUTH_EXECUTOR_MODE", "off");
       await pool.query("TRUNCATE tool_catalogs, oauth_sessions");
-      upstream = { pages: [[railwayTool]], offline: false, requests: [] };
-      vi.mocked(executeMcpOperation).mockImplementation(async (input) =>
-        input.attempt({
-          client: {
-            request: async (request: {
-              method: string;
-              params?: { cursor?: string };
-            }) => {
-              upstream.requests.push(request.method);
-              if (upstream.offline) throw new Error("offline");
-              if (request.method === "tools/call") {
-                if (upstream.callError) throw upstream.callError;
-                return { content: [{ type: "text", text: "ok" }] };
-              }
-              return {
-                tools:
-                  upstream.pages[Number(request.params?.cursor ?? 0)] ?? [],
-                nextCursor:
-                  Number(request.params?.cursor ?? 0) + 1 <
-                  upstream.pages.length
-                    ? String(Number(request.params?.cursor ?? 0) + 1)
-                    : undefined,
-              };
-            },
+      upstream = {
+        pages: [[railwayTool]],
+        offline: false,
+        requests: [],
+        authorizations: [],
+      };
+      transport.prepare.mockReset().mockResolvedValue({});
+      transport.onPrepared.mockReset();
+      transport.request
+        .mockReset()
+        .mockImplementation(
+          async (
+            request: { method: string; params?: { cursor?: string } },
+            accessToken?: string,
+          ) => {
+            upstream.requests.push(request.method);
+            upstream.authorizations.push(accessToken);
+            if (
+              upstream.requiredAccessToken &&
+              accessToken !== upstream.requiredAccessToken
+            )
+              throw new Error("upstream rejected stale OAuth credential");
+            if (upstream.offline) throw new Error("offline");
+            if (request.method === "tools/call") {
+              if (upstream.callError) throw upstream.callError;
+              return { content: [{ type: "text", text: "ok" }] };
+            }
+            return {
+              tools: upstream.pages[Number(request.params?.cursor ?? 0)] ?? [],
+              nextCursor:
+                Number(request.params?.cursor ?? 0) + 1 < upstream.pages.length
+                  ? String(Number(request.params?.cursor ?? 0) + 1)
+                  : undefined,
+            };
           },
-        } as never),
-      );
+        );
       harness = createCatalogFlowHarness(pool, upstream);
     });
+    afterEach(() => vi.unstubAllEnvs());
     async function seedOAuth() {
       await pool.query(
         `INSERT INTO oauth_sessions (
@@ -340,6 +422,46 @@ describe.skipIf(!databaseUrl)(
         credentialManager,
         getCanonical,
       };
+    }
+    async function oauthSource(oauth: ReturnType<typeof oauthServices>) {
+      const canonical = await oauth.getCanonical();
+      if (!canonical?.authorizationEpoch)
+        throw new Error("Expected OAuth grant");
+      const snapshot = {
+        ...catalogSource(harness.railway),
+        authMode: "oauth" as const,
+        canonical,
+        metadata: {
+          userId,
+          serverConfigRevision: "integration-config",
+          authSurfaceRevision: 1,
+          authorizationEpoch: canonical.authorizationEpoch,
+          credentialGeneration: canonical.tokenGeneration,
+        },
+      };
+      const source: ListSource = {
+        ...harness.railway,
+        catalogSource: {
+          ...snapshot,
+          params: {
+            ...snapshot.params,
+            type: "STREAMABLE_HTTP",
+            url: "https://upstream.test/mcp",
+            oauth_required: true,
+            oauth_user_id: userId,
+          },
+          key: {
+            namespaceUuid,
+            mcpServerUuid: railwayUuid,
+            principalKey: `oauth:${credentialUuid}:${authorizationEpoch}`,
+          },
+          revalidate: async () => ({
+            ...snapshot,
+            canonical: await oauth.getCanonical(),
+          }),
+        },
+      };
+      return source;
     }
     afterAll(async () => {
       await pool?.end();
@@ -443,44 +565,105 @@ describe.skipIf(!databaseUrl)(
       expect(prepared.tokenGeneration).toBe(8);
     });
 
+    it("uses the real executor for paginated OAuth discovery and a direct post-restart call with the persisted rotated credential", async () => {
+      await seedOAuth();
+      vi.stubEnv("MCP_OAUTH_EXECUTOR_MODE", "all");
+      upstream.pages = [[railwayTool], [statusTool]];
+      upstream.requiredAccessToken = "access-2";
+      const post = vi.fn(async () =>
+        Response.json({
+          access_token: "access-2",
+          refresh_token: "refresh-2",
+          token_type: "Bearer",
+          expires_in: 3600,
+        }),
+      );
+      const firstOAuth = oauthServices(post);
+      const source = await oauthSource(firstOAuth);
+      const coordinator = harness.makeService().coordinator;
+      const loadSources = async () => [source];
+      const listService = new ToolCatalogListService({
+        loadSources,
+        coordinator,
+        liveDiscovery: async () => {
+          throw new Error("unexpected live discovery");
+        },
+        adminTools: () => [],
+      });
+      transport.prepare.mockImplementation((params) =>
+        firstOAuth.credentialManager.prepare({
+          params,
+          deadlineAt: Date.now() + 5_000,
+          refreshWindowMs: 60_000,
+        }),
+      );
+      expect((await listService.listTools(context, undefined)).tools).toEqual([
+        { ...railwayTool, name: "Railway__deploy" },
+        { ...statusTool, name: "Railway__status" },
+      ]);
+      expect(upstream.requests).toEqual(["tools/list", "tools/list"]);
+      expect(post).toHaveBeenCalledOnce();
+      expect(transport.onPrepared).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: expect.objectContaining({
+            oauth_tokens: expect.objectContaining({ access_token: "access-2" }),
+          }),
+        }),
+      );
+
+      const restartedOAuth = oauthServices();
+      transport.prepare.mockImplementation((params) =>
+        restartedOAuth.credentialManager.prepare({
+          params,
+          deadlineAt: Date.now() + 5_000,
+          refreshWindowMs: 0,
+        }),
+      );
+      const restartedCoordinator = harness.makeService().coordinator;
+      const callService = new ToolCatalogCallService({
+        loadSources,
+        coordinator: restartedCoordinator,
+        liveDiscovery: async () => {
+          throw new Error("unexpected live discovery");
+        },
+        adminTools: () => [],
+        adminContext: () => undefined,
+        executeAdmin: async () => ({ content: [] }),
+        execute: executeMcpOperation,
+        options: async () => ({ timeout: 5_000 }),
+      });
+      await callService.callTool(
+        {
+          method: "tools/call",
+          params: { name: "Railway__deploy", arguments: {} },
+        },
+        { ...context, sessionId: "restarted-session" },
+      );
+      expect(upstream.requests).toEqual([
+        "tools/list",
+        "tools/list",
+        "tools/call",
+      ]);
+      expect(upstream.authorizations).toEqual([
+        "access-2",
+        "access-2",
+        "access-2",
+      ]);
+      expect(transport.onPrepared).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          tokenGeneration: 8,
+          params: expect.objectContaining({
+            oauth_tokens: expect.objectContaining({ access_token: "access-2" }),
+          }),
+        }),
+      );
+      expect(post).toHaveBeenCalledOnce();
+    });
+
     it("hides a catalog immediately after terminal OAuth revocation", async () => {
       await seedOAuth();
       const oauth = oauthServices();
-      const canonical = await oauth.getCanonical();
-      if (!canonical?.authorizationEpoch)
-        throw new Error("Expected OAuth grant");
-      const source: ListSource = {
-        ...harness.railway,
-        catalogSource: {
-          ...catalogSource(harness.railway),
-          authMode: "oauth",
-          canonical,
-          metadata: {
-            userId,
-            serverConfigRevision: "integration-config",
-            authSurfaceRevision: 1,
-            authorizationEpoch: canonical.authorizationEpoch,
-            credentialGeneration: 7,
-          },
-          key: {
-            namespaceUuid,
-            mcpServerUuid: railwayUuid,
-            principalKey: `oauth:${credentialUuid}:${authorizationEpoch}`,
-          },
-          revalidate: async () => ({
-            ...catalogSource(harness.railway),
-            authMode: "oauth" as const,
-            canonical: await oauth.getCanonical(),
-            metadata: {
-              userId,
-              serverConfigRevision: "integration-config",
-              authSurfaceRevision: 1,
-              authorizationEpoch,
-              credentialGeneration: 7,
-            },
-          }),
-        },
-      };
+      const source = await oauthSource(oauth);
       await harness.seed(source, [railwayTool]);
       const coordinator = harness.makeService().coordinator;
       const listService = new ToolCatalogListService({

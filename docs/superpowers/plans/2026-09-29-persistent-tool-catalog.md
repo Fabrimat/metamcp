@@ -2414,20 +2414,21 @@ container's `env` list:
 Verify all three files contain all eight names:
 
 ```powershell
-$names = @(
-  "MCP_TOOL_CATALOG_WRITES_ENABLED",
-  "MCP_TOOL_CATALOG_READS_ENABLED",
-  "MCP_DIRECT_TOOL_ROUTING_ENABLED",
-  "MCP_TOOL_LIST_CHANGED_ENABLED",
-  "MCP_TOOL_CATALOG_NAMESPACE_ALLOWLIST",
-  "MCP_TOOL_CATALOG_FRESH_MS",
-  "MCP_TOOL_CATALOG_HARD_HORIZON_MS",
-  "MCP_TOOL_CATALOG_DISCOVERY_TIMEOUT_MS"
+$pairs = @(
+  @('MCP_TOOL_CATALOG_WRITES_ENABLED', 'METAMCP_TOOL_CATALOG_WRITES_ENABLED'),
+  @('MCP_TOOL_CATALOG_READS_ENABLED', 'METAMCP_TOOL_CATALOG_READS_ENABLED'),
+  @('MCP_DIRECT_TOOL_ROUTING_ENABLED', 'METAMCP_DIRECT_TOOL_ROUTING_ENABLED'),
+  @('MCP_TOOL_LIST_CHANGED_ENABLED', 'METAMCP_TOOL_LIST_CHANGED_ENABLED'),
+  @('MCP_TOOL_CATALOG_NAMESPACE_ALLOWLIST', 'METAMCP_TOOL_CATALOG_NAMESPACE_ALLOWLIST'),
+  @('MCP_TOOL_CATALOG_FRESH_MS', 'METAMCP_TOOL_CATALOG_FRESH_MS'),
+  @('MCP_TOOL_CATALOG_HARD_HORIZON_MS', 'METAMCP_TOOL_CATALOG_HARD_HORIZON_MS'),
+  @('MCP_TOOL_CATALOG_DISCOVERY_TIMEOUT_MS', 'METAMCP_TOOL_CATALOG_DISCOVERY_TIMEOUT_MS')
 )
-foreach ($name in $names) {
-  if (-not (Select-String -Quiet -SimpleMatch $name example.env)) { throw "missing $name in example.env" }
-  if (-not (Select-String -Quiet -SimpleMatch "METAMCP_$name" deploy/kubernetes/example.env)) { throw "missing METAMCP_$name in deploy/kubernetes/example.env" }
-  if (-not (Select-String -Quiet -SimpleMatch $name deploy/kubernetes/metamcp.yaml)) { throw "missing $name in deploy/kubernetes/metamcp.yaml" }
+foreach ($pair in $pairs) {
+  if (-not (Select-String -Quiet -SimpleMatch $pair[0] example.env)) { throw "missing $($pair[0]) in example.env" }
+  if (-not (Select-String -Quiet -SimpleMatch $pair[1] deploy/kubernetes/example.env)) { throw "missing $($pair[1]) in deploy/kubernetes/example.env" }
+  if (-not (Select-String -Quiet -SimpleMatch $pair[0] deploy/kubernetes/metamcp.yaml)) { throw "missing $($pair[0]) in deploy/kubernetes/metamcp.yaml" }
+  if (-not (Select-String -Quiet -SimpleMatch $pair[1] deploy/kubernetes/metamcp.yaml)) { throw "missing $($pair[1]) in deploy/kubernetes/metamcp.yaml" }
 }
 ```
 
@@ -2551,10 +2552,15 @@ enabling reads from an incomplete shadow set.
 - [ ] **Step 8: Enable catalog reads for the selected namespace and perform outage tests**
 
 First rerun the release-SHA integration fault tests that provide deterministic
-offline and hanging transports:
+offline and hanging transports. A missing disposable database URL must stop
+the rollout; a Vitest file with every test skipped is not a passing gate:
 
 ```powershell
+if ([string]::IsNullOrWhiteSpace($env:CATALOG_FLOW_TEST_DATABASE_URL)) {
+  throw 'CATALOG_FLOW_TEST_DATABASE_URL is required for rollout tests'
+}
 corepack pnpm --filter backend exec vitest run src/lib/metamcp/tool-catalog/catalog-flow.integration.test.ts -t "keeps tools visible across outage|rejects a catalog beyond the 24-hour hard horizon|single-flights simultaneous refresh"
+if ($LASTEXITCODE -ne 0) { throw 'Catalog outage integration gate failed' }
 ```
 
 Expected: all three tests PASS. Then enable reads without changing the
@@ -2580,6 +2586,26 @@ revoke a real grant merely to test stale fallback.
 
 - [ ] **Step 9: Enable direct routing and notifications for the selected namespace**
 
+The running Mimir release uses `MCP_OAUTH_EXECUTOR_MODE=list`; OAuth direct
+calls need `all`. Switch it first with a timestamped `.env` backup while direct
+routing remains disabled, then verify both values in the running container:
+
+```powershell
+$oauthAll = $enableReads.Replace(
+  'docker compose up -d --no-deps --force-recreate --pull never --wait --wait-timeout 180 app',
+  "set_flag MCP_OAUTH_EXECUTOR_MODE all`ndocker compose up -d --no-deps --force-recreate --pull never --wait --wait-timeout 180 app"
+).Replace('pre-catalog-reads-', 'pre-catalog-oauth-all-')
+& 'C:\Windows\System32\OpenSSH\ssh.exe' -p 2222 fabrimat@mimir.larosa.work $oauthAll
+if ($LASTEXITCODE -ne 0) { throw 'OAuth executor mode change failed' }
+$verifyOAuthAll = @'
+set -eu
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' metamcp | grep -qx 'MCP_OAUTH_EXECUTOR_MODE=all'
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' metamcp | grep -qx 'MCP_DIRECT_TOOL_ROUTING_ENABLED=false'
+'@
+& 'C:\Windows\System32\OpenSSH\ssh.exe' -p 2222 fabrimat@mimir.larosa.work $verifyOAuthAll
+if ($LASTEXITCODE -ne 0) { throw 'OAuth executor preflight failed; keep direct routing disabled' }
+```
+
 ```powershell
 $directAndNotify = $enableReads.Replace(
   'set_flag MCP_DIRECT_TOOL_ROUTING_ENABLED false',
@@ -2592,25 +2618,36 @@ $directAndNotify = $enableReads.Replace(
   "pre-catalog-direct-"
 )
 & 'C:\Windows\System32\OpenSSH\ssh.exe' -p 2222 fabrimat@mimir.larosa.work $directAndNotify
+if ($LASTEXITCODE -ne 0) { throw 'Direct routing enablement failed' }
+$verifyDirect = $verifyOAuthAll.Replace('MCP_DIRECT_TOOL_ROUTING_ENABLED=false', 'MCP_DIRECT_TOOL_ROUTING_ENABLED=true')
+& 'C:\Windows\System32\OpenSSH\ssh.exe' -p 2222 fabrimat@mimir.larosa.work $verifyDirect
+if ($LASTEXITCODE -ne 0) { throw 'Executor mode or direct routing verification failed' }
 ```
 
-Run the executable proofs for all five behavior gates before making a production
+Run the executable proofs for all seven behavior gates before making a production
 call:
 
 ```powershell
-corepack pnpm --filter backend exec vitest run src/lib/metamcp/tool-catalog/catalog-flow.integration.test.ts -t "routes directly|single-flights simultaneous refresh|persisted rotated credential|emits one list_changed|terminal OAuth revocation"
+if ([string]::IsNullOrWhiteSpace($env:CATALOG_FLOW_TEST_DATABASE_URL)) {
+  throw 'CATALOG_FLOW_TEST_DATABASE_URL is required for rollout tests'
+}
+corepack pnpm --filter backend exec vitest run src/lib/metamcp/tool-catalog/catalog-flow.integration.test.ts src/lib/metamcp/tool-catalog/production-notification.integration.test.ts -t "routes directly|single-flights simultaneous OAuth credential rotation|real executor for paginated OAuth discovery|emits one list_changed|terminal OAuth revocation|sends exactly one MCP list_changed|omits both collision owners"
+if ($LASTEXITCODE -ne 0) { throw 'Catalog direct-routing integration gate failed' }
 ```
 
-Expected: all five tests PASS, proving respectively one owner-only
-`tools/call`, single-flight OAuth refresh, restart reuse of the rotated
-credential, one notification per changed hash, and immediate hiding after
-terminal revocation. Then run one harmless Railway tool from Claude and perform
+Expected: all seven tests PASS, proving owner-only `tools/call`, OAuth
+single-flight refresh, real-executor pagination and restart reuse of the
+rotated credential, one notification per changed hash through the MCP adapter,
+client-visible collision omission, and immediate hiding after terminal
+revocation. Then run one harmless Railway tool from Claude and perform
 one harmless tool activation toggle in MetaMCP; the call must succeed and the
 connected client must receive the changed list without reauthentication.
 
 Do not revoke a real grant during rollout. The terminal-revocation integration
 test is the executable proof for the last item; production verification waits
 for an actual provider revocation.
+Step 11 rolls back catalog flags only; `MCP_OAUTH_EXECUTOR_MODE=all` remains in
+place. Reverting that mode requires a separate decision and verification.
 
 - [ ] **Step 10: Soak and expand**
 
