@@ -51,6 +51,22 @@ spec:
                   key: better-auth-secret
             - name: TRANSFORM_LOCALHOST_TO_DOCKER_INTERNAL
               value: "false"
+            - name: MCP_TOOL_CATALOG_WRITES_ENABLED
+              value: "${METAMCP_TOOL_CATALOG_WRITES_ENABLED}"
+            - name: MCP_TOOL_CATALOG_READS_ENABLED
+              value: "${METAMCP_TOOL_CATALOG_READS_ENABLED}"
+            - name: MCP_DIRECT_TOOL_ROUTING_ENABLED
+              value: "${METAMCP_DIRECT_TOOL_ROUTING_ENABLED}"
+            - name: MCP_TOOL_LIST_CHANGED_ENABLED
+              value: "${METAMCP_TOOL_LIST_CHANGED_ENABLED}"
+            - name: MCP_TOOL_CATALOG_NAMESPACE_ALLOWLIST
+              value: "${METAMCP_TOOL_CATALOG_NAMESPACE_ALLOWLIST}"
+            - name: MCP_TOOL_CATALOG_FRESH_MS
+              value: "${METAMCP_TOOL_CATALOG_FRESH_MS}"
+            - name: MCP_TOOL_CATALOG_HARD_HORIZON_MS
+              value: "${METAMCP_TOOL_CATALOG_HARD_HORIZON_MS}"
+            - name: MCP_TOOL_CATALOG_DISCOVERY_TIMEOUT_MS
+              value: "${METAMCP_TOOL_CATALOG_DISCOVERY_TIMEOUT_MS}"
             - name: BOOTSTRAP_ENABLE
               value: "true"
             - name: BOOTSTRAP_ONLY_FIRST_RUN
