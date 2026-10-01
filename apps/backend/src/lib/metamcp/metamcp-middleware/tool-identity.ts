@@ -3,12 +3,32 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { mcpServersTable } from "@/db/schema";
 
+import { toolCatalogCallService } from "../tool-catalog/call-service";
+import { resolveToolCatalogConfig } from "../tool-catalog/config";
 import { parseToolName } from "../tool-name-parser";
+import type { MetaMCPHandlerContext } from "./functional-middleware";
 
-export async function resolveToolIdentity(toolName: string): Promise<{
+export async function resolveToolIdentity(
+  toolName: string,
+  namespaceUuid?: string,
+  context?: MetaMCPHandlerContext,
+): Promise<{
   mcpServerUuid?: string;
   mcpServerName?: string;
 }> {
+  if (
+    context &&
+    namespaceUuid === context.namespaceUuid &&
+    resolveToolCatalogConfig(process.env, namespaceUuid).directRoutingEnabled
+  ) {
+    const { route, source } = await toolCatalogCallService.resolveRoute(
+      toolName,
+      context,
+    );
+    return route.kind === "upstream"
+      ? { mcpServerUuid: route.serverUuid, mcpServerName: source?.serverName }
+      : {};
+  }
   const parsed = parseToolName(toolName);
   if (!parsed) {
     return {};

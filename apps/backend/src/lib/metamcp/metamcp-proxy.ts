@@ -373,6 +373,14 @@ export const createServer = async (
 
   // Original Call Tool Handler
   const originalCallToolHandler: CallToolHandler = async (request, context) => {
+    if (
+      resolveToolCatalogConfig(process.env, context.namespaceUuid)
+        .directRoutingEnabled
+    ) {
+      const { toolCatalogCallService } =
+        await import("./tool-catalog/call-service");
+      return toolCatalogCallService.callTool(request, context);
+    }
     const { name, arguments: args } = request.params;
 
     // Parse the tool name using shared utility
@@ -499,16 +507,25 @@ export const createServer = async (
     // createRateLimitingMiddleware(),
   )(originalListToolsHandler);
 
+  const auditCallToolMiddleware = createAuditCallToolMiddleware({
+    resolveToolIdentity: (name, namespace) =>
+      resolveToolIdentity(name, namespace, handlerContext),
+  });
+  const filterCallToolMiddleware = createFilterCallToolMiddleware({
+    cacheEnabled: true,
+    customErrorMessage: (toolName, reason) =>
+      `Access denied to tool "${toolName}": ${reason}`,
+  });
   const callToolWithMiddleware = compose(
-    createAuditCallToolMiddleware({ resolveToolIdentity }),
-    createFilterCallToolMiddleware({
-      cacheEnabled: true,
-      customErrorMessage: (toolName, reason) =>
-        `Access denied to tool "${toolName}": ${reason}`,
-    }),
+    auditCallToolMiddleware,
+    filterCallToolMiddleware,
     createToolOverridesCallToolMiddleware({ cacheEnabled: true }),
     // Add more middleware here as needed
     // createAuthorizationMiddleware(),
+  )(originalCallToolHandler);
+  const directCallToolWithMiddleware = compose(
+    auditCallToolMiddleware,
+    filterCallToolMiddleware,
   )(originalCallToolHandler);
 
   // Set up the handlers with middleware
@@ -530,7 +547,11 @@ export const createServer = async (
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    if (isExposedAdminToolName(request.params.name)) {
+    const directRouting = resolveToolCatalogConfig(
+      process.env,
+      handlerContext.namespaceUuid,
+    ).directRoutingEnabled;
+    if (!directRouting && isExposedAdminToolName(request.params.name)) {
       const adminContext = getAdminToolsContext(handlerContext.sessionId);
       if (!adminContext?.enabled || !adminContext.userId) {
         throw new Error(
@@ -545,7 +566,9 @@ export const createServer = async (
       );
     }
 
-    return await callToolWithMiddleware(request, handlerContext);
+    return await (directRouting
+      ? directCallToolWithMiddleware(request, handlerContext)
+      : callToolWithMiddleware(request, handlerContext));
   });
 
   // Get Prompt Handler

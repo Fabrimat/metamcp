@@ -2,6 +2,7 @@ import type { ServerParameters } from "@repo/zod-types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { executeMcpOperation } from "../../../lib/metamcp/operation-executor";
+import { toolCatalogCallService } from "../../../lib/metamcp/tool-catalog/call-service";
 import { toolCatalogListService } from "../../../lib/metamcp/tool-catalog/list-service";
 import {
   createOriginalCallToolHandler,
@@ -41,11 +42,15 @@ vi.mock("../../../lib/metamcp/fetch-metamcp", () => ({
   getMcpServers: h.getServers,
 }));
 vi.mock("../../../lib/metamcp/tool-catalog/list-service", () => ({
+  loadCatalogListSources: vi.fn(),
   toolCatalogListService: {
     listTools: vi.fn(),
     captureLiveSources: vi.fn(),
     ingestLiveDiscovery: vi.fn(),
   },
+}));
+vi.mock("../../../lib/metamcp/tool-catalog/call-service", () => ({
+  toolCatalogCallService: { callTool: vi.fn() },
 }));
 vi.mock("../../../lib/config.service", () => ({
   configService: {
@@ -307,6 +312,25 @@ describe("OpenAPI executor routing", () => {
     expect(toolCatalogListService.listTools).toHaveBeenCalledWith(context, {
       progressToken: "progress",
     });
+    expect(h.getServers).not.toHaveBeenCalled();
+    expect(h.acquire).not.toHaveBeenCalled();
+  });
+  it("uses direct catalog routing when its namespace flag is enabled", async () => {
+    vi.stubEnv("MCP_TOOL_CATALOG_WRITES_ENABLED", "true");
+    vi.stubEnv("MCP_TOOL_CATALOG_READS_ENABLED", "true");
+    vi.stubEnv("MCP_DIRECT_TOOL_ROUTING_ENABLED", "true");
+    vi.mocked(toolCatalogCallService.callTool).mockResolvedValue({
+      content: [{ type: "text", text: "deployed" }],
+    });
+    await expect(invoke("tools/call")).resolves.toMatchObject({
+      content: response.content,
+    });
+    expect(toolCatalogCallService.callTool).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({ name: "railway__deploy" }),
+      }),
+      context,
+    );
     expect(h.getServers).not.toHaveBeenCalled();
     expect(h.acquire).not.toHaveBeenCalled();
   });

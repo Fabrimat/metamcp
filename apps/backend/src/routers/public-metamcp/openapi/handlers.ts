@@ -28,6 +28,7 @@ import {
   createToolOverridesListToolsMiddleware,
 } from "../../../lib/metamcp/metamcp-middleware/tool-overrides.functional";
 import { executeMcpOperation } from "../../../lib/metamcp/operation-executor";
+import { toolCatalogCallService } from "../../../lib/metamcp/tool-catalog/call-service";
 import { resolveToolCatalogConfig } from "../../../lib/metamcp/tool-catalog/config";
 import { discoverCompleteToolCatalog } from "../../../lib/metamcp/tool-catalog/discovery";
 import { toolCatalogListService } from "../../../lib/metamcp/tool-catalog/list-service";
@@ -172,6 +173,11 @@ export const createOriginalListToolsHandler = (
 // Original Call Tool Handler (adapted from metamcp-proxy.ts)
 export const createOriginalCallToolHandler = (): CallToolHandler => {
   return async (request, context) => {
+    if (
+      resolveToolCatalogConfig(process.env, context.namespaceUuid)
+        .directRoutingEnabled
+    )
+      return toolCatalogCallService.callTool(request, context);
     const { name, arguments: args } = request.params;
     const firstDoubleUnderscoreIndex = name.indexOf("__");
     if (firstDoubleUnderscoreIndex === -1)
@@ -266,21 +272,37 @@ export const createMiddlewareEnabledHandlers = (
       ? originalListToolsHandler(request, context)
       : liveListToolsWithMiddleware(request, context);
 
+  const auditCallToolMiddleware = createAuditCallToolMiddleware({
+    resolveToolIdentity: (name, namespace) =>
+      resolveToolIdentity(name, namespace, handlerContext),
+  });
+  const filterCallToolMiddleware = createFilterCallToolMiddleware({
+    cacheEnabled: true,
+    customErrorMessage: (toolName, reason) =>
+      `Access denied to tool "${toolName}": ${reason}`,
+  });
   const callToolWithMiddleware = compose(
-    createAuditCallToolMiddleware({ resolveToolIdentity }),
-    createFilterCallToolMiddleware({
-      cacheEnabled: true,
-      customErrorMessage: (toolName, reason) =>
-        `Access denied to tool "${toolName}": ${reason}`,
-    }),
+    auditCallToolMiddleware,
+    filterCallToolMiddleware,
     createToolOverridesCallToolMiddleware({ cacheEnabled: true }),
     // Add more middleware here as needed
     // createAuthorizationMiddleware(),
+  )(originalCallToolHandler);
+  const directCallToolWithMiddleware = compose(
+    auditCallToolMiddleware,
+    filterCallToolMiddleware,
   )(originalCallToolHandler);
 
   return {
     handlerContext,
     listToolsWithMiddleware,
-    callToolWithMiddleware,
+    callToolWithMiddleware: (
+      request: Parameters<CallToolHandler>[0],
+      context: MetaMCPHandlerContext,
+    ) =>
+      resolveToolCatalogConfig(process.env, context.namespaceUuid)
+        .directRoutingEnabled
+        ? directCallToolWithMiddleware(request, context)
+        : callToolWithMiddleware(request, context),
   };
 };
