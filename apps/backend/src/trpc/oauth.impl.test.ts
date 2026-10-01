@@ -2398,6 +2398,7 @@ describe("oauthImplementations.startAuthorization", () => {
     const { mcpServersRepository } = await import("../db/repositories");
     expect(mcpServersRepository.markOAuthRequired).toHaveBeenCalledWith(
       SERVER_UUID,
+      expect.any(Object),
     );
     if (!result.success) throw new Error("unreachable");
     const url = new URL(result.data.authorization_url);
@@ -2562,6 +2563,9 @@ describe("oauthImplementations.startAuthorization", () => {
       success: false,
       error: "invalid_configuration",
     });
+    const { mcpServersRepository } = await import("../db/repositories");
+    expect(mcpServersRepository.markOAuthRequired).not.toHaveBeenCalled();
+    expect(serverCatalogInvalidate).not.toHaveBeenCalled();
     expect(registrationFetch).not.toHaveBeenCalled();
   });
 
@@ -3270,6 +3274,15 @@ describe("oauthImplementations.startAuthorization", () => {
       expected_state: null,
     });
     upsert.mockResolvedValue({});
+    const { mcpServersRepository } = await import("../db/repositories");
+    const { namespaceMappingsRepository } =
+      await import("../db/repositories/namespace-mappings.repo");
+    vi.mocked(mcpServersRepository.markOAuthRequired)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+    vi.mocked(
+      namespaceMappingsRepository.findNamespacesByServerUuid,
+    ).mockResolvedValueOnce(["namespace"]);
 
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
@@ -3290,8 +3303,77 @@ describe("oauthImplementations.startAuthorization", () => {
     expect(result.data.authorization_url).toContain(
       "client_id=preset-client-id",
     );
+    expect(mcpServersRepository.markOAuthRequired).toHaveBeenCalledWith(
+      SERVER_UUID,
+      expect.any(Object),
+    );
+    expect(serverCatalogInvalidate).toHaveBeenCalledExactlyOnceWith(
+      SERVER_UUID,
+    );
+    expect(emitChanged).toHaveBeenCalledExactlyOnceWith("namespace");
+    expect(serverCatalogInvalidate.mock.invocationCallOrder[0]).toBeLessThan(
+      emitChanged.mock.invocationCallOrder[0],
+    );
+
+    const again = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(again.success).toBe(true);
+    expect(serverCatalogInvalidate).toHaveBeenCalledTimes(1);
+    expect(emitChanged).toHaveBeenCalledTimes(1);
 
     fetchSpy.mockRestore();
+  });
+
+  it("rolls back the OAuth-required transition if catalog invalidation fails", async () => {
+    const {
+      oauthImplementations,
+      findByMcpServerAndUser,
+      upsert,
+      findServerByUuid,
+    } = await loadModule();
+    const { mcpServersRepository } = await import("../db/repositories");
+    findServerByUuid.mockResolvedValue(ownedServer(SERVER_UUID, SERVER_URL));
+    findByMcpServerAndUser.mockResolvedValue({
+      mcp_server_uuid: SERVER_UUID,
+      client_information: {
+        client_id: "preset-client-id",
+        authorization_endpoint: "https://as.example.com/authorize",
+        token_endpoint: "https://as.example.com/token",
+        token_endpoint_auth_method: "none",
+      },
+      tokens: null,
+    });
+    upsert.mockResolvedValue({});
+    let persistedRequired = false;
+    transaction.mockImplementationOnce(async (work) => {
+      let pendingRequired = persistedRequired;
+      const result = await work({
+        recordRequired: () => {
+          pendingRequired = true;
+        },
+      });
+      persistedRequired = pendingRequired;
+      return result;
+    });
+    vi.mocked(mcpServersRepository.markOAuthRequired).mockImplementationOnce(
+      async (_uuid, executor) => {
+        (executor as unknown as { recordRequired(): void }).recordRequired();
+        return true;
+      },
+    );
+    serverCatalogInvalidate.mockRejectedValueOnce(
+      new Error("catalog unavailable"),
+    );
+
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(result.success).toBe(false);
+    expect(persistedRequired).toBe(false);
+    expect(emitChanged).not.toHaveBeenCalled();
   });
 
   // SECURITY regression: an authorization_endpoint controlled by whoever
@@ -3331,6 +3413,10 @@ describe("oauthImplementations.startAuthorization", () => {
     if (!result.success) {
       expect(result.error).toBe("unsafe_authorization_url");
     }
+    const { mcpServersRepository } = await import("../db/repositories");
+    expect(mcpServersRepository.markOAuthRequired).not.toHaveBeenCalled();
+    expect(serverCatalogInvalidate).not.toHaveBeenCalled();
+    expect(emitChanged).not.toHaveBeenCalled();
     expect(result).not.toHaveProperty("data");
     for (const [url] of fetchSpy.mock.calls)
       expect(String(url)).toContain("/.well-known/oauth-protected-resource");

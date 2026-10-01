@@ -808,7 +808,6 @@ export const oauthImplementations = {
         : undefined;
 
     try {
-      await mcpServersRepository.markOAuthRequired(input.mcp_server_uuid);
       const result = await auth(provider, { serverUrl, scope });
       if (result !== "REDIRECT" || !provider.authorizationUrl) {
         // auth() only resolves 'AUTHORIZED' when tokens() returns a value
@@ -861,6 +860,25 @@ export const oauthImplementations = {
           authorizationUrl: provider.authorizationUrl,
         }),
       );
+
+      const oauthRequiredChanged = await db.transaction(async (tx) => {
+        const changed = await mcpServersRepository.markOAuthRequired(
+          input.mcp_server_uuid,
+          tx,
+        );
+        if (changed)
+          await new ToolCatalogRepository(tx).invalidateByServer(
+            input.mcp_server_uuid,
+          );
+        return changed;
+      });
+      if (oauthRequiredChanged)
+        for (const namespaceUuid of new Set(
+          await namespaceMappingsRepository.findNamespacesByServerUuid(
+            input.mcp_server_uuid,
+          ),
+        ))
+          toolCatalogEvents.emitChanged(namespaceUuid);
 
       logger.info(
         `[oauth] startAuthorization succeeded — server=${input.mcp_server_uuid}`,
