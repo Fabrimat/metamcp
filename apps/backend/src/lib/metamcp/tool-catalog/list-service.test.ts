@@ -30,6 +30,7 @@ import {
   loadCatalogListSources,
   ToolCatalogListService,
 } from "./list-service";
+import { hashCompleteTools } from "./revision";
 
 const tool: Tool = { name: "search", inputSchema: { type: "object" } };
 const context: MetaMCPHandlerContext = {
@@ -128,6 +129,37 @@ describe("ToolCatalogListService", () => {
     expect((await f.service.listTools(context, undefined)).tools).toEqual([
       expect.objectContaining({ name: "Search__search" }),
     ]);
+    expect(f.liveDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("computes the content hash of the effective list including admin tools", async () => {
+    const f = fixture();
+    const admin = { ...tool, name: "admin_search" };
+    const service = new ToolCatalogListService({
+      loadSources: f.loadSources,
+      coordinator: { getCatalog: f.getCatalog, ingestCompleteCatalog: vi.fn() },
+      liveDiscovery: f.liveDiscovery,
+      adminTools: () => [admin],
+    });
+    const result = await service.listEffectiveTools(context, undefined, {
+      mode: "no-refresh",
+    });
+    expect(result.hash).toBe(hashCompleteTools(result.tools));
+    expect(result.tools).toContainEqual(admin);
+    expect(f.getCatalog).toHaveBeenCalledWith(f.source.catalogSource, {
+      mode: "no-refresh",
+    });
+  });
+
+  it("does not discover in no-refresh mode and rejects incomplete surfaces", async () => {
+    const f = fixture();
+    f.loadSources.mockResolvedValue([
+      f.source,
+      { ...f.source, serverUuid: "server-b", catalogSource: undefined },
+    ]);
+    await expect(
+      f.service.listEffectiveTools(context, undefined, { mode: "no-refresh" }),
+    ).rejects.toBeInstanceOf(CatalogUnavailableError);
     expect(f.liveDiscovery).not.toHaveBeenCalled();
   });
 

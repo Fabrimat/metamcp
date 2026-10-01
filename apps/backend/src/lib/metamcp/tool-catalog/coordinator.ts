@@ -19,6 +19,7 @@ import type { CanonicalAuthorizationSnapshot } from "../../oauth-upstream/creden
 import { executeMcpOperation } from "../operation-executor";
 import { resolveToolCatalogConfig, type ToolCatalogConfig } from "./config";
 import { discoverCompleteToolCatalog } from "./discovery";
+import { type ToolCatalogEvents, toolCatalogEvents } from "./events";
 import { legacyToolProjection } from "./legacy-projection";
 import {
   type CatalogAuthMode,
@@ -199,6 +200,7 @@ export class ToolCatalogCoordinator {
       repository: Repository;
       pool: LockPool;
       config(namespaceUuid: string): ToolCatalogConfig;
+      events?: Pick<ToolCatalogEvents, "emitChanged">;
     },
   ) {}
 
@@ -285,6 +287,7 @@ export class ToolCatalogCoordinator {
       if (!locked) throw new CatalogUnavailableError();
       const latest = await source.revalidate();
       if (!matches(source, latest)) throw new CatalogUnavailableError();
+      const before = await this.deps.repository.findByKey(source.key);
       const attempted = await this.deps.repository.recordAttempt(
         source.key,
         latest.metadata,
@@ -302,6 +305,10 @@ export class ToolCatalogCoordinator {
         attempted.row_version,
       );
       if (!committed) throw new CatalogUnavailableError();
+      if (before?.catalog_hash !== committed.catalog_hash)
+        (this.deps.events ?? toolCatalogEvents).emitChanged(
+          source.key.namespaceUuid,
+        );
       void legacyToolProjection
         .enqueue(source.key.mcpServerUuid, tools)
         .catch(() => {
@@ -429,6 +436,10 @@ export class ToolCatalogCoordinator {
           attempted.row_version,
         );
         if (!committed) throw new CatalogUnavailableError();
+        if (row?.catalog_hash !== catalogHash)
+          (this.deps.events ?? toolCatalogEvents).emitChanged(
+            source.key.namespaceUuid,
+          );
         void legacyToolProjection
           .enqueue(source.key.mcpServerUuid, tools)
           .catch(() => {

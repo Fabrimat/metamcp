@@ -22,6 +22,7 @@ import {
   CatalogUnavailableError,
   ToolCatalogCoordinator,
 } from "./coordinator";
+import { toolCatalogEvents } from "./events";
 import { legacyToolProjection } from "./legacy-projection";
 import { hashCompleteTools } from "./revision";
 
@@ -161,6 +162,30 @@ afterEach(() => {
 });
 
 describe("catalog coordinator", () => {
+  it("emits only after a changed complete refresh commits", async () => {
+    const emit = vi.spyOn(toolCatalogEvents, "emitChanged");
+    const f = setup();
+    await f.coordinator.forceRefresh(f.source);
+    expect(emit).toHaveBeenCalledExactlyOnceWith("n");
+    expect(
+      f.repository.replaceCompleteCatalog.mock.invocationCallOrder[0],
+    ).toBeLessThan(emit.mock.invocationCallOrder[0]);
+    expect(
+      vi.mocked(legacyToolProjection.enqueue).mock.invocationCallOrder[0],
+    ).toBeGreaterThan(emit.mock.invocationCallOrder[0]);
+  });
+  it("does not emit for identical content or a failed replacement", async () => {
+    const emit = vi.spyOn(toolCatalogEvents, "emitChanged");
+    const identical = setup(0);
+    await identical.coordinator.forceRefresh(identical.source);
+    expect(emit).not.toHaveBeenCalled();
+    const failed = setup();
+    failed.repository.replaceCompleteCatalog.mockResolvedValueOnce(undefined);
+    await expect(
+      failed.coordinator.forceRefresh(failed.source),
+    ).rejects.toBeInstanceOf(CatalogUnavailableError);
+    expect(emit).not.toHaveBeenCalled();
+  });
   it("projects one successful complete discovery after commit", async () => {
     const f = setup();
     await f.coordinator.forceRefresh(f.source);
@@ -416,8 +441,10 @@ describe("catalog coordinator", () => {
     expect(f.lock.release).toHaveBeenCalledOnce();
   });
   it("ingests already complete live tools without enumerating upstream", async () => {
+    const emit = vi.spyOn(toolCatalogEvents, "emitChanged");
     const f = setup();
     await f.coordinator.ingestCompleteCatalog(f.source, tools);
+    expect(emit).toHaveBeenCalledExactlyOnceWith("n");
     expect(executeMcpOperation).not.toHaveBeenCalled();
     expect(f.repository.replaceCompleteCatalog).toHaveBeenCalledWith(
       f.source.key,

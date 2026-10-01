@@ -243,6 +243,18 @@ export class ToolCatalogListService {
     context: MetaMCPHandlerContext,
     requestMeta: Record<string, unknown> | undefined,
   ): Promise<ListToolsResult> {
+    const surface = await this.listEffectiveTools(context, requestMeta, {
+      mode: "serve",
+    });
+    return { tools: surface.tools };
+  }
+
+  /** Recompute a complete visible surface without initiating upstream discovery. */
+  async listEffectiveTools(
+    context: MetaMCPHandlerContext,
+    requestMeta: Record<string, unknown> | undefined,
+    options: { mode: "serve" | "no-refresh" },
+  ): Promise<{ tools: Tool[]; hash: string }> {
     let sources: ListSource[];
     try {
       sources = await this.deps.loadSources(context);
@@ -255,10 +267,12 @@ export class ToolCatalogListService {
     await Promise.all(
       sources.map(async (source) => {
         try {
+          if (!source.catalogSource && options.mode === "no-refresh")
+            throw new CatalogUnavailableError();
           const tools = source.catalogSource
             ? (
                 await this.deps.coordinator.getCatalog(source.catalogSource, {
-                  mode: "serve",
+                  mode: options.mode,
                 })
               ).tools
             : await this.deps.liveDiscovery(source, context, requestMeta);
@@ -273,7 +287,10 @@ export class ToolCatalogListService {
         }
       }),
     );
-    if (servableCatalogCount === 0 && failures > 0)
+    if (
+      (options.mode === "no-refresh" && failures > 0) ||
+      (servableCatalogCount === 0 && failures > 0)
+    )
       throw new CatalogUnavailableError();
     const surface = resolveEffectiveToolSurface(
       catalogs,
@@ -286,7 +303,7 @@ export class ToolCatalogListService {
         collision,
       });
     }
-    return { tools: surface.tools };
+    return { tools: surface.tools, hash: surface.hash };
   }
 
   async captureLiveSources(

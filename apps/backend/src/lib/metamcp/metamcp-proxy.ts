@@ -57,6 +57,10 @@ import {
 import { executeMcpOperation } from "./operation-executor";
 import { resolveToolCatalogConfig } from "./tool-catalog/config";
 import { discoverCompleteToolCatalog } from "./tool-catalog/discovery";
+import {
+  subscribeToToolListChanges,
+  toolCatalogEvents,
+} from "./tool-catalog/events";
 import { toolCatalogListService } from "./tool-catalog/list-service";
 import { parseToolName } from "./tool-name-parser";
 import { sanitizeName } from "./utils";
@@ -106,6 +110,10 @@ export const createServer = async (
   };
 
   const namespace = await namespacesRepository.findByUuid(namespaceUuid);
+  const listChangedEnabled = resolveToolCatalogConfig(
+    process.env,
+    namespaceUuid,
+  ).listChangedEnabled;
 
   const server = new Server(
     {
@@ -116,7 +124,7 @@ export const createServer = async (
       capabilities: {
         prompts: {},
         resources: {},
-        tools: {},
+        tools: listChangedEnabled ? { listChanged: true } : {},
       },
       instructions: namespace?.description ?? undefined,
     },
@@ -136,6 +144,17 @@ export const createServer = async (
     endpointName: requestContext?.endpointName || "unknown",
     auth: requestContext?.auth,
   };
+  const listChangedSubscription = listChangedEnabled
+    ? subscribeToToolListChanges({
+        events: toolCatalogEvents,
+        namespaceUuid,
+        listToolsNoRefresh: () =>
+          toolCatalogListService.listEffectiveTools(handlerContext, undefined, {
+            mode: "no-refresh",
+          }),
+        sendToolListChanged: () => server.sendToolListChanged(),
+      })
+    : undefined;
 
   // Original List Tools Handler
   const originalListToolsHandler: ListToolsHandler = async (
@@ -146,8 +165,15 @@ export const createServer = async (
       process.env,
       context.namespaceUuid,
     );
-    if (catalogFlags.readsEnabled)
-      return toolCatalogListService.listTools(context, request.params?._meta);
+    if (catalogFlags.readsEnabled) {
+      const surface = await toolCatalogListService.listEffectiveTools(
+        context,
+        request.params?._meta,
+        { mode: "serve" },
+      );
+      listChangedSubscription?.recordReturnedHash(surface.hash);
+      return { tools: surface.tools };
+    }
     console.log(
       "[DEBUG-TOOLS] 🔍 tools/list called for namespace:",
       namespaceUuid,
@@ -1059,6 +1085,7 @@ export const createServer = async (
   );
 
   const cleanup = async () => {
+    listChangedSubscription?.unsubscribe();
     // Cleanup is now handled by the pool
     await mcpServerPool.cleanupSession(sessionId);
   };
