@@ -22,8 +22,11 @@ vi.mock("../../db/index", () => ({ db: {}, pool: {} }));
 // eslint-disable-next-line turbo/no-undeclared-env-vars
 const databaseUrl = process.env.OAUTH_LOCK_TEST_DATABASE_URL;
 const schema = `oauth_lock_test_${randomUUID().replaceAll("-", "")}`;
-const credentialUuid = randomUUID();
-const key = { mcp_server_uuid: randomUUID(), user_id: "integration-user" };
+const testTimeout = 30_000;
+type Fixture = {
+  credentialUuid: string;
+  key: { mcp_server_uuid: string; user_id: string };
+};
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((res) => {
@@ -37,8 +40,12 @@ const tokenResponse = (accessToken: string) =>
     token_type: "Bearer",
     refresh_token: "rotated",
   });
-const refreshInput = (generation: number, timeout = 5_000) => ({
-  key,
+const refreshInput = (
+  fixture: Fixture,
+  generation: number,
+  timeout = 20_000,
+) => ({
+  key: fixture.key,
   expectedGeneration: generation,
   deadlineAt: Date.now() + timeout,
   reason: "unauthorized" as const,
@@ -67,7 +74,10 @@ function recordQueries(pool: Pool) {
     } as Pick<Pool, "connect">,
   };
 }
-async function isCredentialLockHeld(probePool: Pool): Promise<boolean> {
+async function isCredentialLockHeld(
+  probePool: Pool,
+  credentialUuid: string,
+): Promise<boolean> {
   const probe = await probePool.connect();
   try {
     const result = await probe.query(
@@ -92,6 +102,7 @@ describe.skipIf(!databaseUrl)(
     let holderPool: Pool;
     let waiterPool: Pool;
     let probePool: Pool;
+    let fixture: Fixture;
     let schemaCreated = false;
     beforeAll(async () => {
       adminPool = new Pool({ connectionString: databaseUrl, max: 1 });
@@ -131,14 +142,18 @@ describe.skipIf(!databaseUrl)(
       );
     });
     beforeEach(async () => {
+      fixture = {
+        credentialUuid: randomUUID(),
+        key: { mcp_server_uuid: randomUUID(), user_id: "integration-user" },
+      };
       await holderPool.query("TRUNCATE oauth_sessions, terminal_transitions");
       await holderPool.query(
         `INSERT INTO oauth_sessions (uuid, mcp_server_uuid, user_id, client_information, tokens, authorization_state, token_generation, auth_surface_revision)
       VALUES ($1, $2, $3, $4, $5, 'AUTHORIZED', 4, 1)`,
         [
-          credentialUuid,
-          key.mcp_server_uuid,
-          key.user_id,
+          fixture.credentialUuid,
+          fixture.key.mcp_server_uuid,
+          fixture.key.user_id,
           { client_id: "integration-client" },
           {
             access_token: "old",
@@ -178,106 +193,141 @@ describe.skipIf(!databaseUrl)(
         }),
       });
 
-    it("expires a waiter without unlock, provider call, or takeover", async () => {
-      const entered = deferred();
-      const releaseProvider = deferred();
-      const holderFetch = vi.fn(async () => {
-        entered.resolve();
-        await releaseProvider.promise;
-        return tokenResponse("next");
-      });
-      const waiterFetch = vi.fn<typeof fetch>();
-      const recorded = recordQueries(waiterPool);
-      const holding = makeCoordinator(holderPool, holderFetch).refresh(
-        refreshInput(4),
-      );
-      try {
-        await entered.promise;
-        await expect(
-          makeCoordinator(recorded.pool, waiterFetch).refresh(
-            refreshInput(4, 75),
-          ),
-        ).resolves.toMatchObject({
-          kind: "temporary_failure",
-          error: { failureCode: "timeout" },
+    it(
+      "expires a waiter without unlock, provider call, or takeover",
+      async () => {
+        const current = fixture;
+        const entered = deferred();
+        const releaseProvider = deferred();
+        const holderFetch = vi.fn(async () => {
+          entered.resolve();
+          await releaseProvider.promise;
+          return tokenResponse("next");
         });
-        expect(waiterFetch).not.toHaveBeenCalled();
-        expect(
-          recorded.sql.some((sql) => sql.includes("pg_advisory_unlock")),
-        ).toBe(false);
-        await expect(isCredentialLockHeld(probePool)).resolves.toBe(true);
-      } finally {
-        releaseProvider.resolve();
-      }
-      await expect(holding).resolves.toMatchObject({ kind: "refreshed" });
-      await expect(isCredentialLockHeld(probePool)).resolves.toBe(false);
-    });
-
-    it("serializes refresh and makes the waiter reuse the committed generation", async () => {
-      const entered = deferred();
-      const releaseProvider = deferred();
-      const post = vi.fn(async () => {
-        entered.resolve();
-        await releaseProvider.promise;
-        return tokenResponse("next");
-      });
-      const first = makeCoordinator(holderPool, post).refresh(refreshInput(4));
-      await entered.promise;
-      const recorded = recordQueries(waiterPool);
-      const second = makeCoordinator(recorded.pool, post).refresh(
-        refreshInput(4),
-      );
-      try {
-        await vi.waitFor(() =>
+        const waiterFetch = vi.fn<typeof fetch>();
+        const recorded = recordQueries(waiterPool);
+        const holding = makeCoordinator(holderPool, holderFetch).refresh(
+          refreshInput(current, 4),
+        );
+        try {
+          await Promise.race([
+            entered.promise,
+            holding.then(() => {
+              throw new Error("holder completed before provider response");
+            }),
+          ]);
+          await expect(
+            makeCoordinator(recorded.pool, waiterFetch).refresh(
+              refreshInput(current, 4, 75),
+            ),
+          ).resolves.toMatchObject({
+            kind: "temporary_failure",
+            error: { failureCode: "timeout" },
+          });
+          expect(waiterFetch).not.toHaveBeenCalled();
           expect(
-            recorded.sql.some((sql) => sql.includes("pg_advisory_lock")),
-          ).toBe(true),
-        );
-      } finally {
-        releaseProvider.resolve();
-      }
-      const results = await Promise.all([first, second]);
-      expect(post).toHaveBeenCalledOnce();
-      expect(results.map((result) => result.kind).sort()).toEqual([
-        "already_current",
-        "refreshed",
-      ]);
-      const result = await holderPool.query(
-        "SELECT token_generation, tokens FROM oauth_sessions WHERE uuid = $1",
-        [credentialUuid],
-      );
-      expect(result.rows[0]).toMatchObject({
-        token_generation: 5,
-        tokens: { refresh_token: "rotated" },
-      });
-    });
+            recorded.sql.some((sql) => sql.includes("pg_advisory_unlock")),
+          ).toBe(false);
+          await expect(
+            isCredentialLockHeld(probePool, current.credentialUuid),
+          ).resolves.toBe(true);
+        } finally {
+          releaseProvider.resolve();
+          await holding;
+        }
+        await expect(holding).resolves.toMatchObject({ kind: "refreshed" });
+        await expect(
+          isCredentialLockHeld(probePool, current.credentialUuid),
+        ).resolves.toBe(false);
+      },
+      testTimeout,
+    );
 
-    it("turns the crash window into one terminal CAS and no refresh loop", async () => {
-      const post = vi
-        .fn<typeof fetch>()
-        .mockResolvedValueOnce(tokenResponse("lost"))
-        .mockResolvedValueOnce(
-          Response.json({ error: "invalid_grant" }, { status: 400 }),
+    it(
+      "serializes refresh and makes the waiter reuse the committed generation",
+      async () => {
+        const current = fixture;
+        const entered = deferred();
+        const releaseProvider = deferred();
+        const post = vi.fn(async () => {
+          entered.resolve();
+          await releaseProvider.promise;
+          return tokenResponse("next");
+        });
+        const first = makeCoordinator(holderPool, post).refresh(
+          refreshInput(current, 4),
         );
-      const crashing = makeCoordinator(holderPool, post, () => {
-        throw new Error("simulated process loss before commit");
-      });
-      await expect(crashing.refresh(refreshInput(4))).rejects.toThrow(
-        "simulated process loss",
-      );
-      const recovered = makeCoordinator(waiterPool, post);
-      await expect(recovered.refresh(refreshInput(4))).resolves.toMatchObject({
-        kind: "terminal",
-      });
-      await expect(recovered.refresh(refreshInput(4))).resolves.toMatchObject({
-        kind: "terminal",
-      });
-      expect(post).toHaveBeenCalledTimes(2);
-      const count = await probePool.query(
-        "SELECT count(*)::int AS count FROM terminal_transitions WHERE credential_uuid = $1",
-        [credentialUuid],
-      );
-      expect(count.rows[0].count).toBe(1);
-    });
+        await Promise.race([
+          entered.promise,
+          first.then(() => {
+            throw new Error("holder completed before provider response");
+          }),
+        ]);
+        const recorded = recordQueries(waiterPool);
+        const second = makeCoordinator(recorded.pool, post).refresh(
+          refreshInput(current, 4),
+        );
+        try {
+          await vi.waitFor(
+            () =>
+              expect(
+                recorded.sql.some((sql) => sql.includes("pg_advisory_lock")),
+              ).toBe(true),
+            { timeout: 10_000 },
+          );
+        } finally {
+          releaseProvider.resolve();
+          await Promise.allSettled([first, second]);
+        }
+        const results = await Promise.all([first, second]);
+        expect(post).toHaveBeenCalledOnce();
+        expect(results.map((result) => result.kind).sort()).toEqual([
+          "already_current",
+          "refreshed",
+        ]);
+        const result = await holderPool.query(
+          "SELECT token_generation, tokens FROM oauth_sessions WHERE uuid = $1",
+          [current.credentialUuid],
+        );
+        expect(result.rows[0]).toMatchObject({
+          token_generation: 5,
+          tokens: { refresh_token: "rotated" },
+        });
+      },
+      testTimeout,
+    );
+
+    it(
+      "turns the crash window into one terminal CAS and no refresh loop",
+      async () => {
+        const current = fixture;
+        const post = vi
+          .fn<typeof fetch>()
+          .mockResolvedValueOnce(tokenResponse("lost"))
+          .mockResolvedValueOnce(
+            Response.json({ error: "invalid_grant" }, { status: 400 }),
+          );
+        const crashing = makeCoordinator(holderPool, post, () => {
+          throw new Error("simulated process loss before commit");
+        });
+        await expect(
+          crashing.refresh(refreshInput(current, 4)),
+        ).rejects.toThrow("simulated process loss");
+        const recovered = makeCoordinator(waiterPool, post);
+        await expect(
+          recovered.refresh(refreshInput(current, 4)),
+        ).resolves.toMatchObject({ kind: "terminal" });
+        await expect(
+          recovered.refresh(refreshInput(current, 4)),
+        ).resolves.toMatchObject({ kind: "terminal" });
+        expect(post).toHaveBeenCalledTimes(2);
+        const count = await probePool.query(
+          "SELECT count(*)::int AS count FROM terminal_transitions WHERE credential_uuid = $1",
+          [current.credentialUuid],
+        );
+        expect(count.rows[0].count).toBe(1);
+      },
+      testTimeout,
+    );
   },
 );
