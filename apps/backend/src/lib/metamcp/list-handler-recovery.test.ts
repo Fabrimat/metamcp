@@ -82,9 +82,6 @@ vi.mock("../config.service", () => ({
     getMcpResetTimeoutOnProgress: async () => true,
   },
 }));
-vi.mock("./tools-sync-cache", () => ({
-  toolsSyncCache: { hasChanged: () => false },
-}));
 vi.mock("./metamcp-middleware/audit-requests.functional", () => ({
   createAuditCallToolMiddleware: () => (handler: unknown) => handler,
 }));

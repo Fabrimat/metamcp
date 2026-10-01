@@ -29,9 +29,21 @@ async function productionTypeScriptFiles(root: string): Promise<string[]> {
 describe("OAuth executor production coverage", () => {
   it("contains no message-based auth recovery or direct refresh bypass", async () => {
     const files = await productionTypeScriptFiles("src");
-    const source = (
-      await Promise.all(files.map((file) => readFile(file, "utf8")))
-    ).join("\n");
+    const sources = await Promise.all(
+      files.map(async (file) => {
+        const source = await readFile(file, "utf8");
+        if (
+          !file.replaceAll("\\", "/").endsWith("/tool-catalog/coordinator.ts")
+        )
+          return source;
+
+        const catalogDiscoveryRequest =
+          /const tools = await executeMcpOperation\(\{\s*operation: "tools\/list",\s*sessionId: source\.sessionId,\s*namespaceUuid: source\.key\.namespaceUuid,\s*serverUuid: source\.key\.mcpServerUuid,\s*params: source\.params,\s*deadlineAt,\s*retryOnTransportLoss: true,\s*attempt: \(connected\) =>\s*discoverCompleteToolCatalog\(\{\s*deadlineAt,\s*requestPage: \(cursor, signal\) =>\s*connected\.client\.request\(/g;
+        expect(source.match(catalogDiscoveryRequest)).toHaveLength(1);
+        return source.replace(catalogDiscoveryRequest, "");
+      }),
+    );
+    const source = sources.join("\n");
 
     expect(source).not.toContain("Invalid or expired OAuth access token");
     expect(source).not.toContain("tryRefreshUpstreamTokens");
