@@ -273,8 +273,7 @@ export const createMiddlewareEnabledHandlers = (
       : liveListToolsWithMiddleware(request, context);
 
   const auditCallToolMiddleware = createAuditCallToolMiddleware({
-    resolveToolIdentity: (name, namespace) =>
-      resolveToolIdentity(name, namespace, handlerContext),
+    resolveToolIdentity,
   });
   const filterCallToolMiddleware = createFilterCallToolMiddleware({
     cacheEnabled: true,
@@ -288,10 +287,22 @@ export const createMiddlewareEnabledHandlers = (
     // Add more middleware here as needed
     // createAuthorizationMiddleware(),
   )(originalCallToolHandler);
-  const directCallToolWithMiddleware = compose(
-    auditCallToolMiddleware,
-    filterCallToolMiddleware,
-  )(originalCallToolHandler);
+  const directCallToolWithMiddleware: CallToolHandler = (request, context) => {
+    // Each call captures its selected route before upstream I/O. An audit never
+    // re-resolves mutable mappings after the tool has run.
+    let selectedIdentity: {
+      mcpServerUuid?: string;
+      mcpServerName?: string;
+    } = {};
+    const audited = createAuditCallToolMiddleware({
+      resolveToolIdentity: async () => selectedIdentity,
+    })((callRequest, callContext) =>
+      toolCatalogCallService.callTool(callRequest, callContext, (identity) => {
+        selectedIdentity = identity;
+      }),
+    );
+    return audited(request, context);
+  };
 
   return {
     handlerContext,

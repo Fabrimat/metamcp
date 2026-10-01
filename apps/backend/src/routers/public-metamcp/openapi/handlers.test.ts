@@ -1,10 +1,13 @@
 import type { ServerParameters } from "@repo/zod-types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createFilterCallToolMiddleware } from "../../../lib/metamcp/metamcp-middleware/filter-tools.functional";
+import { resolveToolIdentity } from "../../../lib/metamcp/metamcp-middleware/tool-identity";
 import { executeMcpOperation } from "../../../lib/metamcp/operation-executor";
 import { toolCatalogCallService } from "../../../lib/metamcp/tool-catalog/call-service";
 import { toolCatalogListService } from "../../../lib/metamcp/tool-catalog/list-service";
 import {
+  createMiddlewareEnabledHandlers,
   createOriginalCallToolHandler,
   createOriginalListToolsHandler,
 } from "./handlers";
@@ -16,6 +19,14 @@ const h = vi.hoisted(() => ({
   replacement: vi.fn(),
   discard: vi.fn(),
   getServers: vi.fn(),
+  auditOptions: undefined as
+    | undefined
+    | {
+        resolveToolIdentity?: (
+          name: string,
+          namespace: string,
+        ) => Promise<{ mcpServerUuid?: string }>;
+      },
 }));
 vi.mock("../../../db/index", () => ({ db: {}, pool: {} }));
 vi.mock("../../../lib/metamcp/operation-executor", async (original) => {
@@ -61,20 +72,29 @@ vi.mock("../../../lib/config.service", () => ({
 }));
 vi.mock(
   "../../../lib/metamcp/metamcp-middleware/audit-requests.functional",
-  () => ({ createAuditCallToolMiddleware: vi.fn() }),
+  () => ({
+    createAuditCallToolMiddleware: vi.fn((options) => {
+      h.auditOptions = options;
+      return (handler: unknown) => handler;
+    }),
+  }),
 );
 vi.mock(
   "../../../lib/metamcp/metamcp-middleware/filter-tools.functional",
   () => ({
-    createFilterCallToolMiddleware: vi.fn(),
-    createFilterListToolsMiddleware: vi.fn(),
+    createFilterCallToolMiddleware: vi.fn(() => (handler: unknown) => handler),
+    createFilterListToolsMiddleware: vi.fn(() => (handler: unknown) => handler),
   }),
 );
 vi.mock(
   "../../../lib/metamcp/metamcp-middleware/tool-overrides.functional",
   () => ({
-    createToolOverridesCallToolMiddleware: vi.fn(),
-    createToolOverridesListToolsMiddleware: vi.fn(),
+    createToolOverridesCallToolMiddleware: vi.fn(
+      () => (handler: unknown) => handler,
+    ),
+    createToolOverridesListToolsMiddleware: vi.fn(
+      () => (handler: unknown) => handler,
+    ),
   }),
 );
 vi.mock("../../../lib/metamcp/metamcp-middleware/tool-identity", () => ({
@@ -333,6 +353,60 @@ describe("OpenAPI executor routing", () => {
     );
     expect(h.getServers).not.toHaveBeenCalled();
     expect(h.acquire).not.toHaveBeenCalled();
+  });
+  it("keeps the selected audit identity when mappings change during a direct call", async () => {
+    vi.stubEnv("MCP_TOOL_CATALOG_WRITES_ENABLED", "true");
+    vi.stubEnv("MCP_TOOL_CATALOG_READS_ENABLED", "true");
+    vi.stubEnv("MCP_DIRECT_TOOL_ROUTING_ENABLED", "true");
+    vi.mocked(resolveToolIdentity).mockResolvedValue({
+      mcpServerUuid: "new-owner",
+    });
+    vi.mocked(toolCatalogCallService.callTool).mockImplementation(
+      async (_request, _context, onSelectedRoute) => {
+        onSelectedRoute?.({ mcpServerUuid: "selected-owner" });
+        return { content: [{ type: "text", text: "done" }] };
+      },
+    );
+    const handlers = createMiddlewareEnabledHandlers("session", "namespace");
+    await handlers.callToolWithMiddleware(
+      { method: "tools/call", params: { name: "railway__deploy" } },
+      handlers.handlerContext,
+    );
+    expect(
+      await h.auditOptions?.resolveToolIdentity?.(
+        "railway__deploy",
+        "namespace",
+      ),
+    ).toEqual({ mcpServerUuid: "selected-owner" });
+    expect(resolveToolIdentity).not.toHaveBeenCalled();
+  });
+  it("lets the direct resolver validate a current alias without the legacy raw-name filter", async () => {
+    vi.stubEnv("MCP_TOOL_CATALOG_WRITES_ENABLED", "true");
+    vi.stubEnv("MCP_TOOL_CATALOG_READS_ENABLED", "true");
+    vi.stubEnv("MCP_DIRECT_TOOL_ROUTING_ENABLED", "true");
+    vi.mocked(createFilterCallToolMiddleware).mockImplementationOnce(
+      () => () => async () => ({
+        content: [{ type: "text", text: "legacy filter rejected alias" }],
+        isError: true,
+      }),
+    );
+    vi.mocked(toolCatalogCallService.callTool).mockResolvedValue({
+      content: [{ type: "text", text: "done" }],
+    });
+    const handlers = createMiddlewareEnabledHandlers("session", "namespace");
+    await expect(
+      handlers.callToolWithMiddleware(
+        { method: "tools/call", params: { name: "railway__release" } },
+        handlers.handlerContext,
+      ),
+    ).resolves.toMatchObject({ content: [{ type: "text", text: "done" }] });
+    expect(toolCatalogCallService.callTool).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({ name: "railway__release" }),
+      }),
+      handlers.handlerContext,
+      expect.any(Function),
+    );
   });
   it("discovers with captured revision and caller identity before shadow ingest", async () => {
     vi.stubEnv("MCP_TOOL_CATALOG_WRITES_ENABLED", "true");

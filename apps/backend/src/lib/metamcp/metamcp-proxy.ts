@@ -508,8 +508,7 @@ export const createServer = async (
   )(originalListToolsHandler);
 
   const auditCallToolMiddleware = createAuditCallToolMiddleware({
-    resolveToolIdentity: (name, namespace) =>
-      resolveToolIdentity(name, namespace, handlerContext),
+    resolveToolIdentity,
   });
   const filterCallToolMiddleware = createFilterCallToolMiddleware({
     cacheEnabled: true,
@@ -523,10 +522,26 @@ export const createServer = async (
     // Add more middleware here as needed
     // createAuthorizationMiddleware(),
   )(originalCallToolHandler);
-  const directCallToolWithMiddleware = compose(
-    auditCallToolMiddleware,
-    filterCallToolMiddleware,
-  )(originalCallToolHandler);
+  const directCallToolWithMiddleware: CallToolHandler = (request, context) => {
+    let selectedIdentity: {
+      mcpServerUuid?: string;
+      mcpServerName?: string;
+    } = {};
+    const audited = createAuditCallToolMiddleware({
+      resolveToolIdentity: async () => selectedIdentity,
+    })(async (callRequest, callContext) => {
+      const { toolCatalogCallService } =
+        await import("./tool-catalog/call-service");
+      return toolCatalogCallService.callTool(
+        callRequest,
+        callContext,
+        (identity) => {
+          selectedIdentity = identity;
+        },
+      );
+    });
+    return audited(request, context);
+  };
 
   // Set up the handlers with middleware
   server.setRequestHandler(ListToolsRequestSchema, async (request) => {

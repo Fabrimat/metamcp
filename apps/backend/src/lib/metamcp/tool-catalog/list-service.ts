@@ -300,6 +300,15 @@ export class ToolCatalogListService {
     );
   }
 
+  /** Share the caller-specific discovery path with direct routing for uncacheable sources. */
+  async discoverLiveSource(
+    source: ListSource,
+    context: MetaMCPHandlerContext,
+    requestMeta: Record<string, unknown> | undefined,
+  ): Promise<Tool[]> {
+    return this.deps.liveDiscovery(source, context, requestMeta);
+  }
+
   async ingestLiveDiscovery(
     source: ListSource | undefined,
     tools: Tool[],

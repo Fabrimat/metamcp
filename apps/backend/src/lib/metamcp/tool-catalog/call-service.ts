@@ -22,7 +22,11 @@ import {
   resolveEffectiveToolSurface,
   type ToolRoute,
 } from "./effective-surface";
-import { type ListSource, loadCatalogListSources } from "./list-service";
+import {
+  type ListSource,
+  loadCatalogListSources,
+  toolCatalogListService,
+} from "./list-service";
 
 export class ToolRouteIneligibleError extends Error {
   constructor(name: string) {
@@ -41,6 +45,11 @@ export class ToolNameCollisionError extends ToolRouteIneligibleError {
 
 type Dependencies = {
   loadSources(context: MetaMCPHandlerContext): Promise<ListSource[]>;
+  liveDiscovery(
+    source: ListSource,
+    context: MetaMCPHandlerContext,
+    requestMeta: Record<string, unknown> | undefined,
+  ): Promise<Tool[]>;
   coordinator: Pick<
     typeof toolCatalogCoordinator,
     "getCatalog" | "scheduleRefresh"
@@ -64,7 +73,7 @@ function unknownTool(error: unknown, upstreamName: string): boolean {
   const message = error.message.toLowerCase();
   const name = upstreamName.toLowerCase();
   return (
-    /\b(?:unknown|unrecognized|no such)\s+tool\b|\btool\s+not found\b/i.test(
+    /\b(?:unknown|unrecognized|no such)\s+tool\s*(?::|$)|\btool\s+not found\b/i.test(
       message,
     ) ||
     [
@@ -81,26 +90,42 @@ function unknownTool(error: unknown, upstreamName: string): boolean {
 export class ToolCatalogCallService {
   constructor(private readonly deps: Dependencies) {}
 
-  /** The catalog is read without discovery; failed eligibility cannot grant a route. */
-  private async currentSurface(context: MetaMCPHandlerContext) {
+  /** Match list semantics: include every servable current source, excluding failed ones. */
+  private async currentSurface(
+    context: MetaMCPHandlerContext,
+    requestMeta?: Record<string, unknown>,
+  ) {
     let sources: ListSource[];
     try {
       sources = await this.deps.loadSources(context);
     } catch {
       throw new CatalogUnavailableError();
     }
-    const catalogs = await Promise.all(
+    const results = await Promise.allSettled(
       sources.map(async (source) => {
-        if (!source.catalogSource) throw new CatalogUnavailableError();
-        const { tools } = await this.deps.coordinator.getCatalog(
-          source.catalogSource,
-          {
-            mode: "no-refresh",
-          },
-        );
+        const tools = source.catalogSource
+          ? (
+              await this.deps.coordinator.getCatalog(source.catalogSource, {
+                mode: "no-refresh",
+              })
+            ).tools
+          : await this.deps.liveDiscovery(source, context, requestMeta);
         return { ...source, tools };
       }),
     );
+    const catalogs = results
+      .filter(
+        (
+          result,
+        ): result is PromiseFulfilledResult<ListSource & { tools: Tool[] }> =>
+          result.status === "fulfilled",
+      )
+      .map((result) => result.value);
+    if (
+      catalogs.length === 0 &&
+      results.some((result) => result.status === "rejected")
+    )
+      throw new CatalogUnavailableError();
     return {
       sources,
       surface: resolveEffectiveToolSurface(
@@ -114,11 +139,15 @@ export class ToolCatalogCallService {
   async resolveRoute(
     name: string,
     context: MetaMCPHandlerContext,
+    requestMeta?: Record<string, unknown>,
   ): Promise<{
     route: ToolRoute;
     source?: ListSource;
   }> {
-    const { sources, surface } = await this.currentSurface(context);
+    const { sources, surface } = await this.currentSurface(
+      context,
+      requestMeta,
+    );
     if (
       surface.collisions.some((collision) => collision.effectiveName === name)
     )
@@ -128,18 +157,29 @@ export class ToolCatalogCallService {
       throw new ToolRouteIneligibleError(name);
     if (route.kind === "admin") return { route };
     const source = sources.find((item) => item.serverUuid === route.serverUuid);
-    if (!source?.catalogSource) throw new ToolRouteIneligibleError(name);
+    if (!source?.catalogSource && !source?.liveParams)
+      throw new ToolRouteIneligibleError(name);
     return { route, source };
   }
 
   async callTool(
     request: CallToolRequest,
     context: MetaMCPHandlerContext,
+    onSelectedRoute?: (identity: {
+      mcpServerUuid?: string;
+      mcpServerName?: string;
+    }) => void,
   ): Promise<CallToolResult> {
     // Keep the presented effective name intact; the route owns the raw upstream name.
     const { route, source } = await this.resolveRoute(
       request.params.name,
       context,
+      request.params._meta,
+    );
+    onSelectedRoute?.(
+      route.kind === "upstream"
+        ? { mcpServerUuid: route.serverUuid, mcpServerName: source?.serverName }
+        : {},
     );
     if (route.kind === "admin") {
       const admin = this.deps.adminContext(context.sessionId);
@@ -151,20 +191,22 @@ export class ToolCatalogCallService {
         request.params.arguments,
       );
     }
-    if (!source?.catalogSource)
+    if (!source?.catalogSource && !source?.liveParams)
       throw new ToolRouteIneligibleError(request.params.name);
     const catalogSource = source.catalogSource;
+    const sourceParams = catalogSource?.params ?? source.liveParams;
+    if (!sourceParams) throw new ToolRouteIneligibleError(request.params.name);
     const forwarded = context.clientRequestHeaders
       ? extractForwardedHeaders(context.clientRequestHeaders, {
-          [route.serverUuid]: catalogSource.params,
+          [route.serverUuid]: sourceParams,
         })[route.serverUuid]
       : undefined;
     const params = forwarded
       ? {
-          ...catalogSource.params,
-          headers: mergeHeaders(catalogSource.params.headers, forwarded),
+          ...sourceParams,
+          headers: mergeHeaders(sourceParams.headers, forwarded),
         }
-      : catalogSource.params;
+      : sourceParams;
     const requestOptions = await this.deps.options();
     const deadlineAt =
       Date.now() +
@@ -193,7 +235,7 @@ export class ToolCatalogCallService {
           ),
       })) as CallToolResult;
     } catch (error) {
-      if (unknownTool(error, route.upstreamName))
+      if (catalogSource && unknownTool(error, route.upstreamName))
         this.deps.coordinator.scheduleRefresh(catalogSource, "unknown_tool");
       throw error;
     }
@@ -202,6 +244,8 @@ export class ToolCatalogCallService {
 
 export const toolCatalogCallService = new ToolCatalogCallService({
   loadSources: loadCatalogListSources,
+  liveDiscovery: (source, context, requestMeta) =>
+    toolCatalogListService.discoverLiveSource(source, context, requestMeta),
   coordinator: toolCatalogCoordinator,
   adminTools: (context) => {
     const admin = getAdminToolsContext(context.sessionId);

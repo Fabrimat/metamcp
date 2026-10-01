@@ -15,7 +15,7 @@ vi.mock("./legacy-projection", () => ({
   legacyToolProjection: { enqueue: vi.fn() },
 }));
 vi.mock("@/utils/logger", () => ({
-  default: { error: vi.fn(), warn: vi.fn() },
+  default: { error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
 }));
 
 import { executeMcpOperation } from "../operation-executor";
@@ -43,10 +43,12 @@ const request = {
 };
 
 function fixture() {
-  const getCatalog = vi.fn(async () => ({
-    tools: [tool],
-    state: "fresh" as const,
-  }));
+  const getCatalog = vi.fn(
+    async (_catalogSource?: ListSource["catalogSource"]) => ({
+      tools: [tool],
+      state: "fresh" as const,
+    }),
+  );
   const scheduleRefresh = vi.fn();
   const loadSources = vi.fn(async (): Promise<ListSource[]> => [source]);
   const adminTools = vi.fn((): Tool[] => []);
@@ -54,9 +56,11 @@ function fixture() {
     (): { enabled: boolean; userId?: string } | undefined => undefined,
   );
   const executeAdmin = vi.fn().mockResolvedValue({ content: [] });
+  const liveDiscovery = vi.fn(async (): Promise<Tool[]> => [tool]);
   const service = new ToolCatalogCallService({
     loadSources,
     coordinator: { getCatalog, scheduleRefresh },
+    liveDiscovery,
     adminTools,
     execute: executeMcpOperation,
     adminContext,
@@ -75,6 +79,7 @@ function fixture() {
     adminTools,
     adminContext,
     executeAdmin,
+    liveDiscovery,
   };
 }
 
@@ -130,6 +135,28 @@ describe("ToolCatalogCallService", () => {
     );
   });
 
+  it("records the selected owner before the upstream call can change mappings", async () => {
+    const f = fixture();
+    let selected: { mcpServerUuid?: string; mcpServerName?: string } = {};
+    vi.mocked(executeMcpOperation).mockImplementation(async ({ attempt }) => {
+      expect(selected).toEqual({
+        mcpServerUuid: "railway-id",
+        mcpServerName: "railway",
+      });
+      f.loadSources.mockResolvedValue([]);
+      return attempt({
+        client: { request: vi.fn().mockResolvedValue({ content: [] }) },
+      } as never);
+    });
+    await f.service.callTool(request, context, (identity) => {
+      selected = identity;
+    });
+    expect(selected).toEqual({
+      mcpServerUuid: "railway-id",
+      mcpServerName: "railway",
+    });
+  });
+
   it("rejects inactive tools and unavailable catalogs before upstream I/O", async () => {
     const f = fixture();
     f.loadSources.mockResolvedValueOnce([
@@ -141,6 +168,82 @@ describe("ToolCatalogCallService", () => {
       CatalogUnavailableError,
     );
     expect(executeMcpOperation).not.toHaveBeenCalled();
+  });
+
+  it("routes cached tools while an unrelated expired catalog is unavailable", async () => {
+    const f = fixture();
+    const other = {
+      ...source,
+      serverUuid: "other-id",
+      serverName: "other",
+      catalogSource: { params: { name: "other" } } as never,
+    };
+    f.loadSources.mockResolvedValue([source, other]);
+    f.getCatalog.mockImplementation(async (catalogSource) => {
+      if (catalogSource === other.catalogSource)
+        throw new CatalogUnavailableError();
+      return { tools: [tool], state: "fresh" as const };
+    });
+    await expect(f.service.callTool(request, context)).resolves.toMatchObject({
+      content: [],
+    });
+    expect(f.liveDiscovery).not.toHaveBeenCalled();
+    expect(executeMcpOperation).toHaveBeenCalledOnce();
+  });
+
+  it("includes forwarded live tools in collision resolution using current headers", async () => {
+    const f = fixture();
+    const forwarded: ListSource = {
+      ...source,
+      serverUuid: "forwarded-id",
+      liveParams: {
+        name: "railway",
+        forward_headers: { "x-tenant": "x-tenant" },
+      } as never,
+      catalogSource: undefined,
+    };
+    f.loadSources.mockResolvedValue([source, forwarded]);
+    await expect(
+      f.service.callTool(request, {
+        ...context,
+        clientRequestHeaders: { "x-tenant": "tenant-a" },
+      }),
+    ).rejects.toThrow();
+    expect(f.liveDiscovery).toHaveBeenCalledWith(
+      forwarded,
+      expect.objectContaining({
+        clientRequestHeaders: { "x-tenant": "tenant-a" },
+      }),
+      undefined,
+    );
+    expect(executeMcpOperation).not.toHaveBeenCalled();
+  });
+
+  it("routes a forwarded live source with the current request headers", async () => {
+    const f = fixture();
+    const forwarded: ListSource = {
+      ...source,
+      catalogSource: undefined,
+      liveParams: {
+        name: "railway",
+        type: "STDIO",
+        forward_headers: { "x-tenant": "x-tenant" },
+      } as never,
+    };
+    f.loadSources.mockResolvedValue([forwarded]);
+    const caller = {
+      ...context,
+      clientRequestHeaders: { "x-tenant": "tenant-a" },
+    };
+    await expect(f.service.callTool(request, caller)).resolves.toMatchObject({
+      content: [],
+    });
+    expect(f.liveDiscovery).toHaveBeenCalledWith(forwarded, caller, undefined);
+    expect(executeMcpOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({ headers: expect.any(Object) }),
+      }),
+    );
   });
 
   it("omits collisions including an admin tool shortcut", async () => {
@@ -178,14 +281,15 @@ describe("ToolCatalogCallService", () => {
     expect(executeMcpOperation).toHaveBeenCalledOnce();
   });
 
-  it.each(["Invalid project argument", "Tool argument not found"])(
-    "does not refresh for unrelated InvalidParams: %s",
-    async (message) => {
-      const f = fixture();
-      const invalid = new McpError(ErrorCode.InvalidParams, message);
-      vi.mocked(executeMcpOperation).mockRejectedValueOnce(invalid);
-      await expect(f.service.callTool(request, context)).rejects.toBe(invalid);
-      expect(f.scheduleRefresh).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    "Invalid project argument",
+    "Tool argument not found",
+    "Unknown tool argument",
+  ])("does not refresh for unrelated InvalidParams: %s", async (message) => {
+    const f = fixture();
+    const invalid = new McpError(ErrorCode.InvalidParams, message);
+    vi.mocked(executeMcpOperation).mockRejectedValueOnce(invalid);
+    await expect(f.service.callTool(request, context)).rejects.toBe(invalid);
+    expect(f.scheduleRefresh).not.toHaveBeenCalled();
+  });
 });
