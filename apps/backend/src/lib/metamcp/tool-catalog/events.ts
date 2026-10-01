@@ -38,17 +38,36 @@ export function subscribeToToolListChanges(input: {
 }) {
   let previousHash: string | undefined;
   let pending = false;
+  let dirty = false;
+  let returnedListVersion = 0;
   let closed = false;
   const onChanged = async () => {
-    if (closed || pending || previousHash === undefined) return;
+    if (closed || previousHash === undefined) return;
+    dirty = true;
+    if (pending) return;
     pending = true;
     try {
-      const next = await input.listToolsNoRefresh();
-      if (closed || next.hash === previousHash) return;
-      await input.sendToolListChanged();
-      if (!closed) previousHash = next.hash;
-    } catch {
-      // A later event retries against the last list actually returned or notified.
+      // Let same-turn signals join this drain before taking the first snapshot.
+      await Promise.resolve();
+      while (dirty && !closed) {
+        dirty = false;
+        const version = returnedListVersion;
+        try {
+          const next = await input.listToolsNoRefresh();
+          if (closed) break;
+          if (dirty || version !== returnedListVersion) {
+            dirty = true;
+            continue;
+          }
+          if (next.hash === previousHash) continue;
+          await input.sendToolListChanged();
+          if (closed) break;
+          if (version === returnedListVersion) previousHash = next.hash;
+          else dirty = true;
+        } catch {
+          // Preserve the last hash. Retry only if a newer event arrived.
+        }
+      }
     } finally {
       pending = false;
     }
@@ -56,7 +75,10 @@ export function subscribeToToolListChanges(input: {
   const unsubscribe = input.events.subscribe(input.namespaceUuid, onChanged);
   return {
     recordReturnedHash(hash: string): void {
-      if (!closed) previousHash = hash;
+      if (closed) return;
+      previousHash = hash;
+      returnedListVersion++;
+      if (pending) dirty = true;
     },
     currentHash(): string | undefined {
       return previousHash;
