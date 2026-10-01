@@ -71,6 +71,36 @@ type LockClient = {
 };
 type LockPool = { connect(): Promise<LockClient> };
 
+async function connectBeforeDeadline(
+  pool: LockPool,
+  deadlineAt: number,
+): Promise<LockClient> {
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) throw new CatalogUnavailableError();
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pending = pool.connect().then((client) => {
+    if (expired) {
+      client.release();
+      throw new CatalogUnavailableError();
+    }
+    return client;
+  });
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new CatalogUnavailableError());
+        }, remaining);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function keyString(key: ToolCatalogKey): string {
   return JSON.stringify([
     key.namespaceUuid,
@@ -136,6 +166,24 @@ function status(
     now,
     config,
     current.authMode,
+  );
+}
+
+function completedSince(
+  before: DatabaseToolCatalog | undefined,
+  after: DatabaseToolCatalog | undefined,
+  current: CatalogSnapshot,
+  config: ToolCatalogConfig,
+): after is DatabaseToolCatalog & { tools: Tool[]; catalog_hash: string } {
+  return (
+    !!after?.tools &&
+    !!after.catalog_hash &&
+    status(after, current, new Date(), config) === "fresh" &&
+    !!after.last_success_at &&
+    (!before ||
+      (after.row_version > before.row_version &&
+        (!before.last_success_at ||
+          after.last_success_at.getTime() > before.last_success_at.getTime())))
   );
 }
 
@@ -219,12 +267,14 @@ export class ToolCatalogCoordinator {
     const deadlineAt = Date.now() + config.discoveryTimeoutMs;
     const current = await source.revalidate();
     if (!matches(source, current)) throw new CatalogUnavailableError();
-    let row = await this.deps.repository.findByKey(source.key);
+    const before = await this.deps.repository.findByKey(source.key);
+    let row = before;
     if (row?.next_refresh_at && row.next_refresh_at.getTime() > Date.now())
       throw new CatalogUnavailableError();
-    const client = await this.deps.pool.connect();
+    const client = await connectBeforeDeadline(this.deps.pool, deadlineAt);
     const lockKey = advisoryKey(source.key);
     let locked = false;
+    let released = false;
     try {
       const acquired = await client.query(
         "SELECT pg_try_advisory_lock($1::bigint) AS acquired",
@@ -232,6 +282,8 @@ export class ToolCatalogCoordinator {
       );
       locked = acquired.rows[0]?.acquired === true;
       if (!locked) {
+        client.release();
+        released = true;
         if (background) throw new CatalogUnavailableError();
         while (Date.now() < deadlineAt) {
           await new Promise((resolve) =>
@@ -243,15 +295,11 @@ export class ToolCatalogCoordinator {
           const latest = await source.revalidate();
           if (!matches(source, latest)) throw new CatalogUnavailableError();
           row = await this.deps.repository.findByKey(source.key);
-          if (
-            status(row, latest, new Date(), config) === "fresh" &&
-            row?.tools &&
-            row.catalog_hash
-          ) {
+          if (completedSince(before, row, latest, config)) {
             return {
               tools: row.tools,
               catalogHash: row.catalog_hash,
-              changed: true,
+              changed: before?.catalog_hash !== row.catalog_hash,
             };
           }
         }
@@ -260,6 +308,13 @@ export class ToolCatalogCoordinator {
       const latest = await source.revalidate();
       if (!matches(source, latest)) throw new CatalogUnavailableError();
       row = await this.deps.repository.findByKey(source.key);
+      if (completedSince(before, row, latest, config)) {
+        return {
+          tools: row.tools,
+          catalogHash: row.catalog_hash,
+          changed: before?.catalog_hash !== row.catalog_hash,
+        };
+      }
       if (row?.next_refresh_at && row.next_refresh_at.getTime() > Date.now())
         throw new CatalogUnavailableError();
       const attemptAt = new Date();
@@ -298,12 +353,15 @@ export class ToolCatalogCoordinator {
         const verified = await source.revalidate();
         if (!matches(source, verified)) throw new CatalogUnavailableError();
         const catalogHash = hashCompleteTools(tools);
+        const completedAt = new Date(
+          Math.max(Date.now(), (row?.last_success_at?.getTime() ?? 0) + 1),
+        );
         const committed = await this.deps.repository.replaceCompleteCatalog(
           source.key,
           tools,
           catalogHash,
           verified.metadata,
-          new Date(),
+          completedAt,
           attempted.row_version,
         );
         if (!committed) throw new CatalogUnavailableError();
@@ -332,7 +390,7 @@ export class ToolCatalogCoordinator {
             [lockKey],
           );
       } finally {
-        client.release();
+        if (!released) client.release();
       }
     }
   }

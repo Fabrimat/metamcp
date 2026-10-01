@@ -303,6 +303,74 @@ describe("catalog coordinator", () => {
     expect(f.repository.recordAttempt).not.toHaveBeenCalled();
     expect(f.lock.release).toHaveBeenCalledOnce();
   });
+  it("does not mistake an existing fresh row or an attempt bump for the lock owner's commit", async () => {
+    vi.useFakeTimers();
+    const f = setup(0);
+    const before = existingRow(f);
+    const lastSuccess = before.last_success_at;
+    if (!lastSuccess) throw new Error("Expected successful catalog test row");
+    f.lock.query.mockResolvedValue({ rows: [{ acquired: false }] });
+    let settled = false;
+    const pending = f.coordinator.forceRefresh(f.source).then((result) => {
+      settled = true;
+      return result;
+    });
+    await vi.advanceTimersByTimeAsync(101);
+    expect(settled).toBe(false);
+    expect(f.lock.release).toHaveBeenCalledOnce();
+    f.setRow({ ...before, row_version: before.row_version + 1 });
+    await vi.advanceTimersByTimeAsync(101);
+    expect(settled).toBe(false);
+    f.setRow({
+      ...before,
+      row_version: before.row_version + 2,
+      last_success_at: new Date(lastSuccess.getTime() + 1),
+    });
+    await vi.advanceTimersByTimeAsync(101);
+    await expect(pending).resolves.toMatchObject({ tools, changed: false });
+    expect(f.lock.release).toHaveBeenCalledOnce();
+  });
+  it("reuses a completed generation that appeared while acquiring the lock", async () => {
+    const f = setup(0);
+    const before = existingRow(f);
+    const lastSuccess = before.last_success_at;
+    if (!lastSuccess) throw new Error("Expected successful catalog test row");
+    f.pool.connect.mockImplementation(async () => {
+      f.setRow({
+        ...before,
+        row_version: before.row_version + 2,
+        last_success_at: new Date(lastSuccess.getTime() + 1),
+      });
+      return f.lock;
+    });
+    await expect(f.coordinator.forceRefresh(f.source)).resolves.toMatchObject({
+      tools,
+      changed: false,
+    });
+    expect(f.repository.recordAttempt).not.toHaveBeenCalled();
+    expect(executeMcpOperation).not.toHaveBeenCalled();
+    expect(f.lock.release).toHaveBeenCalledOnce();
+  });
+  it("times out pool acquisition and releases a client acquired after the deadline", async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    let provide!: (client: typeof f.lock) => void;
+    f.pool.connect.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          provide = resolve;
+        }),
+    );
+    const pending = f.coordinator.forceRefresh(f.source);
+    const rejection = expect(pending).rejects.toBeInstanceOf(
+      CatalogUnavailableError,
+    );
+    await vi.advanceTimersByTimeAsync(1001);
+    await rejection;
+    provide(f.lock);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.lock.release).toHaveBeenCalledOnce();
+  });
   it("stale background lock loser skips immediately", async () => {
     const f = setup(300001);
     f.lock.query.mockResolvedValue({ rows: [{ acquired: false }] });
