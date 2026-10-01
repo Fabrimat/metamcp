@@ -1,0 +1,314 @@
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../../db", () => ({ pool: {} }));
+vi.mock("../../../db/repositories/tool-catalogs.repo", () => ({
+  toolCatalogsRepository: {},
+}));
+vi.mock("../operation-executor", () => ({ executeMcpOperation: vi.fn() }));
+
+import type { DatabaseToolCatalog } from "../../../db/repositories/tool-catalogs.repo";
+import { executeMcpOperation } from "../operation-executor";
+import {
+  type CatalogSnapshot,
+  type CatalogSource,
+  CatalogUnavailableError,
+  ToolCatalogCoordinator,
+} from "./coordinator";
+import { hashCompleteTools } from "./revision";
+
+const tools: Tool[] = [{ name: "a", inputSchema: { type: "object" } }];
+const config = {
+  writesEnabled: true,
+  readsEnabled: true,
+  directRoutingEnabled: true,
+  listChangedEnabled: true,
+  freshMs: 300_000,
+  hardHorizonMs: 86_400_000,
+  discoveryTimeoutMs: 1000,
+};
+function setup(age?: number) {
+  const metadata = {
+    userId: "u",
+    serverConfigRevision: "config",
+    authSurfaceRevision: 0,
+    authorizationEpoch: "static:config:0",
+    credentialGeneration: 0,
+  };
+  const snapshot: CatalogSnapshot = {
+    metadata,
+    authMode: "static",
+    canonical: undefined,
+    serverRevision: 1,
+    mappingRevision: 1,
+    eligible: true,
+    requiresForwardedHeaders: false,
+  };
+  const source: CatalogSource = {
+    key: { namespaceUuid: "n", mcpServerUuid: "s", principalKey: "static:u:s" },
+    params: {
+      uuid: "s",
+      name: "server",
+      description: "",
+      type: "STDIO",
+      stderr: "pipe",
+      created_at: "2026-01-01",
+      status: "ACTIVE",
+    },
+    sessionId: "session",
+    ...snapshot,
+    revalidate: vi.fn(async () => snapshot),
+  };
+  let row =
+    age === undefined
+      ? undefined
+      : ({
+          ...metadata,
+          uuid: "row",
+          namespace_uuid: "n",
+          mcp_server_uuid: "s",
+          principal_key: "static:u:s",
+          user_id: "u",
+          server_config_revision: "config",
+          auth_surface_revision: 0,
+          authorization_epoch: "static:config:0",
+          credential_generation: 0,
+          state: "fresh",
+          tools,
+          catalog_hash: hashCompleteTools(tools),
+          last_success_at: new Date(Date.now() - age),
+          last_attempt_at: new Date(),
+          next_refresh_at: null,
+          failure_count: 0,
+          row_version: 4,
+          created_at: new Date(),
+          updated_at: new Date(),
+        } as DatabaseToolCatalog);
+  const repository = {
+    findByKey: vi.fn(async () => row),
+    recordAttempt: vi.fn(async () => {
+      row = {
+        ...row,
+        row_version: (row?.row_version ?? 0) + 1,
+        failure_count: row?.failure_count ?? 0,
+      } as DatabaseToolCatalog;
+      return row;
+    }),
+    replaceCompleteCatalog: vi.fn(
+      async (_key, discovered, hash, _metadata, now, version) => {
+        if (row?.row_version !== version) return undefined;
+        row = {
+          ...row,
+          tools: discovered,
+          catalog_hash: hash,
+          last_success_at: now,
+          server_config_revision: "config",
+          auth_surface_revision: 0,
+          authorization_epoch: "static:config:0",
+          state: "fresh",
+          row_version: version + 1,
+        } as DatabaseToolCatalog;
+        return row;
+      },
+    ),
+    recordFailure: vi.fn(async () => true),
+    updateDerivedState: vi.fn(async () => true),
+  };
+  const lock = {
+    query: vi.fn(async () => ({ rows: [{ acquired: true }] })),
+    release: vi.fn(),
+  };
+  const pool = { connect: vi.fn(async () => lock) };
+  const request = vi.fn().mockResolvedValue({ tools });
+  vi.mocked(executeMcpOperation).mockImplementation(async (input) =>
+    input.attempt({ client: { request } } as never),
+  );
+  const coordinator = new ToolCatalogCoordinator({
+    repository,
+    pool,
+    config: () => config,
+  });
+  return {
+    coordinator,
+    repository,
+    source,
+    snapshot,
+    lock,
+    pool,
+    request,
+    setRow: (next: DatabaseToolCatalog | undefined) => {
+      row = next;
+    },
+    getRow: () => row,
+  };
+}
+function existingRow(fixture: ReturnType<typeof setup>): DatabaseToolCatalog {
+  const row = fixture.getRow();
+  if (!row) throw new Error("Expected catalog test row");
+  return row;
+}
+afterEach(() => {
+  vi.useRealTimers();
+  vi.clearAllMocks();
+});
+
+describe("catalog coordinator", () => {
+  it("serves fresh and successful empty without upstream I/O", async () => {
+    const f = setup(0);
+    f.setRow({ ...existingRow(f), tools: [] });
+    await expect(
+      f.coordinator.getCatalog(f.source, { mode: "serve" }),
+    ).resolves.toEqual({ tools: [], state: "fresh" });
+    expect(executeMcpOperation).not.toHaveBeenCalled();
+  });
+  it("serves stale immediately and shares its refresh", async () => {
+    const f = setup(300001);
+    let finish!: (value: { tools: Tool[] }) => void;
+    f.request.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await expect(
+      f.coordinator.getCatalog(f.source, { mode: "serve" }),
+    ).resolves.toEqual({ tools, state: "stale" });
+    await f.coordinator.getCatalog(f.source, { mode: "serve" });
+    await vi.waitFor(() => expect(f.request).toHaveBeenCalledOnce());
+    finish({ tools });
+    await f.coordinator.flushRefresh(f.source.key);
+    expect(f.repository.updateDerivedState).toHaveBeenCalledWith(
+      f.source.key,
+      hashCompleteTools(tools),
+      "stale",
+      4,
+    );
+  });
+  it.each([undefined, 86_400_001])(
+    "blocks unavailable catalogs (%s) until commit",
+    async (age) => {
+      const f = setup(age);
+      await expect(
+        f.coordinator.getCatalog(f.source, { mode: "serve" }),
+      ).resolves.toEqual({ tools, state: "fresh" });
+      expect(f.repository.replaceCompleteCatalog).toHaveBeenCalledOnce();
+      expect(f.lock.release).toHaveBeenCalledOnce();
+    },
+  );
+  it.each([undefined, 86_400_001])(
+    "no-refresh fails explicitly for unavailable (%s)",
+    async (age) => {
+      const f = setup(age);
+      await expect(
+        f.coordinator.getCatalog(f.source, { mode: "no-refresh" }),
+      ).rejects.toBeInstanceOf(CatalogUnavailableError);
+      expect(executeMcpOperation).not.toHaveBeenCalled();
+    },
+  );
+  it("single-flights concurrent force refreshes", async () => {
+    const f = setup();
+    await Promise.all([
+      f.coordinator.forceRefresh(f.source),
+      f.coordinator.forceRefresh(f.source),
+      f.coordinator.forceRefresh(f.source),
+    ]);
+    expect(executeMcpOperation).toHaveBeenCalledOnce();
+  });
+  it("does not replace on partial failure; persists post-increment backoff", async () => {
+    const f = setup(300001);
+    f.setRow({ ...existingRow(f), failure_count: 2 });
+    f.request
+      .mockResolvedValueOnce({ tools, nextCursor: "two" })
+      .mockRejectedValueOnce(new Error("offline"));
+    await expect(f.coordinator.forceRefresh(f.source)).rejects.toThrow(
+      "offline",
+    );
+    expect(f.repository.replaceCompleteCatalog).not.toHaveBeenCalled();
+    const args = f.repository.recordFailure.mock.calls[0] as unknown as [
+      unknown,
+      Date,
+      Date,
+      number,
+    ];
+    expect(args[2].getTime() - args[1].getTime()).toBe(20000);
+    expect(args[3]).toBe(5);
+    expect(f.lock.release).toHaveBeenCalledOnce();
+  });
+  it("honors persistent backoff including forced refresh", async () => {
+    const f = setup(300001);
+    f.setRow({
+      ...existingRow(f),
+      next_refresh_at: new Date(Date.now() + 5000),
+    });
+    await f.coordinator.getCatalog(f.source, { mode: "serve" });
+    await f.coordinator.flushRefresh(f.source.key);
+    await expect(f.coordinator.forceRefresh(f.source)).rejects.toBeInstanceOf(
+      CatalogUnavailableError,
+    );
+    expect(executeMcpOperation).not.toHaveBeenCalled();
+  });
+  it.each(["mapping", "authorization", "permission"])(
+    "rejects %s drift during discovery",
+    async (drift) => {
+      const f = setup();
+      f.request.mockImplementation(async () => {
+        if (drift === "mapping") f.snapshot.mappingRevision++;
+        else if (drift === "permission") f.snapshot.eligible = false;
+        else
+          f.snapshot.metadata = {
+            ...f.snapshot.metadata,
+            authSurfaceRevision: 1,
+          };
+        return { tools };
+      });
+      await expect(f.coordinator.forceRefresh(f.source)).rejects.toBeInstanceOf(
+        CatalogUnavailableError,
+      );
+      expect(f.repository.replaceCompleteCatalog).not.toHaveBeenCalled();
+    },
+  );
+  it("rejects a CAS miss without returning uncommitted tools", async () => {
+    const f = setup();
+    f.repository.replaceCompleteCatalog.mockResolvedValueOnce(undefined);
+    await expect(f.coordinator.forceRefresh(f.source)).rejects.toBeInstanceOf(
+      CatalogUnavailableError,
+    );
+  });
+  it("does not discover when current OAuth authorization is terminal", async () => {
+    const f = setup();
+    f.source.authMode = "oauth";
+    f.snapshot.authMode = "oauth";
+    f.source.canonical = {
+      credentialUuid: "credential",
+      state: "REAUTHORIZATION_REQUIRED",
+      authSurfaceRevision: 0,
+      authorizationEpoch: "epoch",
+      tokenGeneration: 0,
+      providerSubject: null,
+    };
+    f.snapshot.canonical = f.source.canonical;
+    await expect(f.coordinator.forceRefresh(f.source)).rejects.toBeInstanceOf(
+      CatalogUnavailableError,
+    );
+    expect(executeMcpOperation).not.toHaveBeenCalled();
+  });
+  it("awaits the other process commit without discovering", async () => {
+    const f = setup();
+    f.lock.query.mockResolvedValue({ rows: [{ acquired: false }] });
+    setTimeout(() => f.setRow(setup(0).getRow()), 10);
+    await expect(f.coordinator.forceRefresh(f.source)).resolves.toMatchObject({
+      tools,
+      changed: true,
+    });
+    expect(f.repository.recordAttempt).not.toHaveBeenCalled();
+    expect(f.lock.release).toHaveBeenCalledOnce();
+  });
+  it("stale background lock loser skips immediately", async () => {
+    const f = setup(300001);
+    f.lock.query.mockResolvedValue({ rows: [{ acquired: false }] });
+    await f.coordinator.getCatalog(f.source, { mode: "serve" });
+    await f.coordinator.flushRefresh(f.source.key);
+    expect(executeMcpOperation).not.toHaveBeenCalled();
+    expect(f.lock.release).toHaveBeenCalledOnce();
+  });
+});
