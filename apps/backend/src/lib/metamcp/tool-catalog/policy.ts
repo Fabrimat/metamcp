@@ -44,10 +44,10 @@ export function buildCatalogIdentity(input: {
   let principalKey: string;
   if (input.authMode === "oauth") {
     if (!input.userId || !authorized(input.canonical)) return "bypass";
-    principalKey = `oauth:${input.canonical.credentialUuid}:${input.canonical.providerSubject ?? ""}`;
+    principalKey = `oauth:${input.canonical.credentialUuid}:${input.canonical.providerSubject ?? input.canonical.authorizationEpoch}`;
   } else {
     if (input.canonical) return "bypass";
-    principalKey = `static:${input.userId ?? "anonymous"}`;
+    principalKey = `static:${input.userId ?? "public"}:${input.serverUuid}`;
   }
 
   if (input.requiresForwardedHeaders)

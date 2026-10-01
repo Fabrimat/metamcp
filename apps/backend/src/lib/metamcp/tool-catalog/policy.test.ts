@@ -206,6 +206,30 @@ describe("buildCatalogIdentity", () => {
     ).not.toEqual(buildCatalogIdentity(base));
   });
 
+  it("uses authorization epoch when an OAuth provider has no verified subject", () => {
+    expect(
+      buildCatalogIdentity({
+        ...base,
+        canonical: { ...canonical, providerSubject: null },
+      }),
+    ).toMatchObject({ principalKey: "oauth:credential-a:epoch-a" });
+    expect(
+      buildCatalogIdentity({
+        ...base,
+        canonical: {
+          ...canonical,
+          providerSubject: null,
+          authorizationEpoch: "epoch-b",
+        },
+      }),
+    ).not.toEqual(
+      buildCatalogIdentity({
+        ...base,
+        canonical: { ...canonical, providerSubject: null },
+      }),
+    );
+  });
+
   it("bypasses forwarded identities without a stable principal key", () => {
     expect(
       buildCatalogIdentity({ ...base, requiresForwardedHeaders: true }),
@@ -246,7 +270,7 @@ describe("buildCatalogIdentity", () => {
         authMode: "static",
         canonical: undefined,
       }),
-    ).toMatchObject({ principalKey: "static:user-a" });
+    ).toMatchObject({ principalKey: "static:user-a:server-a" });
     expect(
       buildCatalogIdentity({
         ...base,
@@ -259,6 +283,47 @@ describe("buildCatalogIdentity", () => {
         ...base,
         authMode: "static",
         canonical: undefined,
+      }),
+    );
+    expect(
+      buildCatalogIdentity({
+        ...base,
+        authMode: "static",
+        canonical: undefined,
+        serverUuid: "server-b",
+      }),
+    ).not.toEqual(
+      buildCatalogIdentity({
+        ...base,
+        authMode: "static",
+        canonical: undefined,
+      }),
+    );
+  });
+
+  it("uses a server-scoped public static principal without a user", () => {
+    expect(
+      buildCatalogIdentity({
+        ...base,
+        authMode: "static",
+        canonical: undefined,
+        userId: null,
+      }),
+    ).toMatchObject({ principalKey: "static:public:server-a" });
+    expect(
+      buildCatalogIdentity({
+        ...base,
+        authMode: "static",
+        canonical: undefined,
+        userId: null,
+        serverUuid: "server-b",
+      }),
+    ).not.toEqual(
+      buildCatalogIdentity({
+        ...base,
+        authMode: "static",
+        canonical: undefined,
+        userId: null,
       }),
     );
   });
