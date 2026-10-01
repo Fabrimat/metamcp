@@ -1,8 +1,46 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { coordinatorRefresh, coordinatorMarkTerminal } = vi.hoisted(() => ({
+const {
+  coordinatorRefresh,
+  coordinatorMarkTerminal,
+  catalogInvalidate,
+  serverCatalogInvalidate,
+  emitChanged,
+  transaction,
+} = vi.hoisted(() => ({
   coordinatorRefresh: vi.fn(),
   coordinatorMarkTerminal: vi.fn(),
+  catalogInvalidate: vi.fn().mockResolvedValue(undefined),
+  serverCatalogInvalidate: vi.fn().mockResolvedValue(undefined),
+  emitChanged: vi.fn(),
+  transaction: vi.fn((work: (tx: object) => Promise<unknown>) => work({})),
+}));
+
+vi.mock("../db", () => ({
+  db: { transaction },
+}));
+vi.mock("../db/repositories/namespace-mappings.repo", () => ({
+  namespaceMappingsRepository: {
+    findNamespacesByServerUuid: vi.fn().mockResolvedValue([]),
+  },
+}));
+vi.mock("../db/repositories/tool-catalogs.repo", () => ({
+  ToolCatalogRepository: class {
+    invalidateByServerAndUser = catalogInvalidate;
+    invalidateByServer = serverCatalogInvalidate;
+  },
+  toolCatalogsRepository: { invalidateByServerAndUser: vi.fn() },
+}));
+vi.mock("../lib/metamcp/tool-catalog/events", () => ({
+  toolCatalogEvents: { emitChanged },
+}));
+vi.mock("../lib/metamcp/tool-catalog/authorization-lifecycle", () => ({
+  catalogAuthorizationLifecycleFor: (coordinator: {
+    markTerminal: unknown;
+  }) => ({
+    markTerminal: coordinator.markTerminal,
+    afterTerminalResult: vi.fn().mockResolvedValue(undefined),
+  }),
 }));
 
 vi.mock("../lib/oauth-upstream/refresh-coordinator", () => ({
@@ -170,6 +208,48 @@ describe("persisted OAuth protocol context", () => {
   };
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.restoreAllMocks());
+
+  it("invalidates the user's catalogs when a new authorization epoch commits", async () => {
+    const { oauthImplementations } = await setup();
+    const result = await oauthImplementations.exchangeToken(
+      { code: "C", state },
+      "user-a",
+    );
+    expect(result.success).toBe(true);
+    expect(catalogInvalidate).toHaveBeenCalledExactlyOnceWith(
+      serverUuid,
+      "user-a",
+    );
+  });
+
+  it("fails the grant when catalog invalidation fails and emits no change", async () => {
+    const { oauthImplementations, oauthSessionsRepository } = await setup();
+    let persistedEpoch = "old";
+    transaction.mockImplementationOnce(async (work) => {
+      let pendingEpoch = persistedEpoch;
+      const result = await work({
+        recordEpoch: (epoch: string) => {
+          pendingEpoch = epoch;
+        },
+      });
+      persistedEpoch = pendingEpoch;
+      return result;
+    });
+    vi.mocked(
+      oauthSessionsRepository.commitAuthorizationGrant,
+    ).mockImplementationOnce(async (input, executor) => {
+      (executor as unknown as { recordEpoch(epoch: string): void }).recordEpoch(
+        input.authorizationEpoch,
+      );
+      return { uuid: "committed" } as never;
+    });
+    catalogInvalidate.mockRejectedValueOnce(new Error("catalog unavailable"));
+    await expect(
+      oauthImplementations.exchangeToken({ code: "C", state }, "user-a"),
+    ).rejects.toThrow("catalog unavailable");
+    expect(persistedEpoch).toBe("old");
+    expect(emitChanged).not.toHaveBeenCalled();
+  });
 
   it("consumes a callback when advertised confidential auth lacks its persisted secret", async () => {
     const { oauthImplementations, session, fetchSpy } = await setup();
@@ -562,6 +642,7 @@ describe("persisted OAuth protocol context", () => {
           refresh_token: refreshToken,
         }),
       }),
+      expect.any(Object),
     );
     session.expected_state = state;
     fetchSpy.mockResolvedValueOnce(
@@ -870,11 +951,129 @@ describe("oauthImplementations get/upsert authorization", () => {
     );
 
     expect(result.success).toBe(true);
-    expect(upsert).toHaveBeenCalledWith({
-      mcp_server_uuid: serverUuid,
-      user_id: userId,
-      code_verifier: "verifier-a",
+    expect(upsert).toHaveBeenCalledWith(
+      {
+        mcp_server_uuid: serverUuid,
+        user_id: userId,
+        code_verifier: "verifier-a",
+      },
+      expect.any(Object),
+    );
+  });
+
+  it("keeps identical client registration from invalidating catalogs", async () => {
+    const {
+      oauthImplementations,
+      findByMcpServerAndUser,
+      upsert,
+      findServerByUuid,
+    } = await loadModule();
+    const { mcpServersRepository } = await import("../db/repositories");
+    findServerByUuid.mockResolvedValue({
+      uuid: serverUuid,
+      user_id: null,
+      type: "STREAMABLE_HTTP",
+      url: "https://mcp.example.com",
     });
+    vi.mocked(mcpServersRepository.markOAuthRequired).mockResolvedValue(false);
+    findByMcpServerAndUser.mockResolvedValue({
+      client_information: { client_id: "same" },
+      auth_surface_revision: 7,
+    });
+    upsert.mockResolvedValue({
+      ...sessionFor(userId, "CALLER"),
+      client_information: { client_id: "same" },
+      auth_surface_revision: 7,
+    });
+
+    const result = await oauthImplementations.upsert(
+      {
+        mcp_server_uuid: serverUuid,
+        client_information: { client_id: "same" },
+      },
+      userId,
+    );
+    expect(result.success).toBe(true);
+    expect(catalogInvalidate).not.toHaveBeenCalled();
+    expect(emitChanged).not.toHaveBeenCalled();
+  });
+
+  it("invalidates every principal when upsert first requires OAuth", async () => {
+    const { oauthImplementations, upsert, findServerByUuid } =
+      await loadModule();
+    const { mcpServersRepository } = await import("../db/repositories");
+    findServerByUuid.mockResolvedValue({
+      uuid: serverUuid,
+      user_id: null,
+      type: "STREAMABLE_HTTP",
+      url: "https://mcp.example.com",
+    });
+    vi.mocked(mcpServersRepository.markOAuthRequired).mockResolvedValue(true);
+    upsert.mockResolvedValue(sessionFor(userId, "CALLER"));
+
+    expect(
+      (
+        await oauthImplementations.upsert(
+          { mcp_server_uuid: serverUuid, code_verifier: "verifier" },
+          userId,
+        )
+      ).success,
+    ).toBe(true);
+    expect(serverCatalogInvalidate).toHaveBeenCalledExactlyOnceWith(serverUuid);
+    expect(catalogInvalidate).not.toHaveBeenCalled();
+  });
+
+  it("rolls back client registration when catalog invalidation fails", async () => {
+    const {
+      oauthImplementations,
+      findByMcpServerAndUser,
+      upsert,
+      findServerByUuid,
+    } = await loadModule();
+    const { mcpServersRepository } = await import("../db/repositories");
+    findServerByUuid.mockResolvedValue({
+      uuid: serverUuid,
+      user_id: null,
+      type: "STREAMABLE_HTTP",
+      url: "https://mcp.example.com",
+    });
+    vi.mocked(mcpServersRepository.markOAuthRequired).mockResolvedValue(false);
+    let persistedClientId = "old";
+    transaction.mockImplementationOnce(async (work) => {
+      let pendingClientId = persistedClientId;
+      const result = await work({
+        recordClientId: (id: string) => {
+          pendingClientId = id;
+        },
+      });
+      persistedClientId = pendingClientId;
+      return result;
+    });
+    findByMcpServerAndUser.mockResolvedValue({
+      client_information: { client_id: "old" },
+      auth_surface_revision: 7,
+    });
+    upsert.mockImplementationOnce(async (_input, executor) => {
+      (executor as { recordClientId(id: string): void }).recordClientId("new");
+      return {
+        ...sessionFor(userId, "CALLER"),
+        client_information: { client_id: "new" },
+        auth_surface_revision: 8,
+      };
+    });
+    catalogInvalidate.mockRejectedValueOnce(new Error("catalog unavailable"));
+
+    const result = await oauthImplementations.upsert(
+      { mcp_server_uuid: serverUuid, client_information: { client_id: "new" } },
+      userId,
+    );
+    expect(result.success).toBe(false);
+    expect(persistedClientId).toBe("old");
+    expect(catalogInvalidate).toHaveBeenCalledExactlyOnceWith(
+      serverUuid,
+      userId,
+    );
+    expect(emitChanged).not.toHaveBeenCalled();
   });
 });
 
@@ -983,17 +1182,20 @@ describe("oauthImplementations.exchangeToken", () => {
 
     expect(result.success).toBe(true);
     expect(upsert).toHaveBeenCalledTimes(1);
-    expect(upsert).toHaveBeenCalledWith({
-      credentialUuid: "sess",
-      observedGeneration: 3,
-      authorizationEpoch: expect.any(String),
-      tokens: expect.objectContaining({
-        access_token: "AT_xyz",
-        token_type: "Bearer",
-        expires_in: 3600,
-        refresh_token: "RT_abc",
-      }),
-    });
+    expect(upsert).toHaveBeenCalledWith(
+      {
+        credentialUuid: "sess",
+        observedGeneration: 3,
+        authorizationEpoch: expect.any(String),
+        tokens: expect.objectContaining({
+          access_token: "AT_xyz",
+          token_type: "Bearer",
+          expires_in: 3600,
+          refresh_token: "RT_abc",
+        }),
+      },
+      expect.any(Object),
+    );
     fetchSpy.mockRestore();
   });
 
@@ -2093,6 +2295,7 @@ describe("exchangeToken state CSRF validation", () => {
         user_id: USER_ID,
         expected_state: "the-csrf-nonce",
       }),
+      expect.any(Object),
     );
   });
 });
@@ -2581,6 +2784,7 @@ describe("oauthImplementations.startAuthorization", () => {
         redirect_uris: [metadataUrl],
         token_endpoint_auth_method: "none",
       },
+      expect.any(Object),
     );
     expect(
       vi
@@ -2638,6 +2842,7 @@ describe("oauthImplementations.startAuthorization", () => {
         redirect_uris: [metadataUrl],
         _metamcp_registration: "url_based",
       }),
+      expect.any(Object),
     );
   });
 
@@ -2787,6 +2992,7 @@ describe("oauthImplementations.startAuthorization", () => {
         _metamcp_registration: "dynamic",
         redirect_uris: [override],
       }),
+      expect.any(Object),
     );
   });
 

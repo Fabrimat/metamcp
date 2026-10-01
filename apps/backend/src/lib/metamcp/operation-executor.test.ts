@@ -16,6 +16,8 @@ const h = vi.hoisted(() => ({
   markTerminal: vi.fn(),
   invalidate: vi.fn(),
   prepare: vi.fn(),
+  catalogMarkTerminal: vi.fn(),
+  afterTerminalResult: vi.fn(),
 }));
 vi.mock("./mcp-server-pool", () => ({
   mcpServerPool: {
@@ -43,6 +45,12 @@ vi.mock("../oauth-upstream/refresh-coordinator", () => ({
 }));
 vi.mock("../oauth-upstream/credential-manager", () => ({
   credentialManager: { prepare: h.prepare },
+}));
+vi.mock("./tool-catalog/authorization-lifecycle", () => ({
+  catalogAuthorizationLifecycleFor: () => ({
+    markTerminal: h.catalogMarkTerminal,
+    afterTerminalResult: h.afterTerminalResult,
+  }),
 }));
 vi.mock("../oauth-upstream/provider", () => ({
   OAuthUpstreamClientProvider: class {},
@@ -118,6 +126,8 @@ describe("pooled operation recovery", () => {
       credential: credential(6),
       error: new OAuthExecutionError("reauthorization_required"),
     });
+    h.catalogMarkTerminal.mockReset().mockImplementation(h.markTerminal);
+    h.afterTerminalResult.mockReset().mockResolvedValue(undefined);
   });
 
   it.each([

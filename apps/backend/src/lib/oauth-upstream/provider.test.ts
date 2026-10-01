@@ -6,8 +6,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resolveOAuthTokenContext } from "./token-exchange";
 
+const { catalogInvalidate, emitChanged } = vi.hoisted(() => ({
+  catalogInvalidate: vi.fn().mockResolvedValue(undefined),
+  emitChanged: vi.fn(),
+}));
+vi.mock("../../db", () => ({
+  db: { transaction: (work: (tx: object) => Promise<unknown>) => work({}) },
+}));
+vi.mock("../../db/repositories/namespace-mappings.repo", () => ({
+  namespaceMappingsRepository: {
+    findNamespacesByServerUuid: vi.fn().mockResolvedValue(["namespace"]),
+  },
+}));
+vi.mock("../../db/repositories/tool-catalogs.repo", () => ({
+  ToolCatalogRepository: class {
+    invalidateByServerAndUser = catalogInvalidate;
+  },
+}));
+vi.mock("../metamcp/tool-catalog/events", () => ({
+  toolCatalogEvents: { emitChanged },
+}));
+
 vi.mock("../../db/repositories", () => ({
   oauthSessionsRepository: {
+    findCredential: vi.fn(),
     findByMcpServerAndUser: vi.fn(),
     upsert: vi.fn(),
     saveDynamicClientInformation: vi.fn(),
@@ -47,6 +69,9 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
     const saveDynamicClientInformation = repositories.oauthSessionsRepository
       .saveDynamicClientInformation as ReturnType<typeof vi.fn>;
     saveDynamicClientInformation.mockResolvedValue(true);
+    vi.mocked(
+      repositories.oauthSessionsRepository.findCredential,
+    ).mockResolvedValue(undefined);
     return {
       provider: new OAuthUpstreamClientProvider({
         mcpServerUuid: SERVER,
@@ -167,12 +192,43 @@ describe("OAuthUpstreamClientProvider user-scoped persistence", () => {
 
     await provider.saveClientInformation({ client_id: metadataUrl });
 
-    expect(saveDynamicClientInformation).toHaveBeenCalledWith(SERVER, USER, {
-      client_id: metadataUrl,
-      _metamcp_registration: "url_based",
-      redirect_uris: [metadataUrl],
-      token_endpoint_auth_method: "none",
-    });
+    expect(saveDynamicClientInformation).toHaveBeenCalledWith(
+      SERVER,
+      USER,
+      {
+        client_id: metadataUrl,
+        _metamcp_registration: "url_based",
+        redirect_uris: [metadataUrl],
+        token_endpoint_auth_method: "none",
+      },
+      expect.any(Object),
+    );
+    expect(catalogInvalidate).toHaveBeenCalledExactlyOnceWith(SERVER, USER);
+    expect(emitChanged).toHaveBeenCalledExactlyOnceWith("namespace");
+  });
+
+  it("does not invalidate when dynamic client information is unchanged", async () => {
+    const { provider } = await load();
+    const { oauthSessionsRepository } = await import("../../db/repositories");
+    vi.mocked(oauthSessionsRepository.findCredential).mockResolvedValue({
+      client_information: {
+        client_id: "client",
+        _metamcp_registration: "dynamic",
+        redirect_uris: [provider.redirectUrl],
+      },
+    } as never);
+    await provider.saveClientInformation({ client_id: "client" });
+    expect(catalogInvalidate).not.toHaveBeenCalled();
+    expect(emitChanged).not.toHaveBeenCalled();
+  });
+
+  it("does not emit when dynamic registration invalidation fails", async () => {
+    const { provider } = await load();
+    catalogInvalidate.mockRejectedValueOnce(new Error("catalog unavailable"));
+    await expect(
+      provider.saveClientInformation({ client_id: "new-client" }),
+    ).rejects.toThrow("catalog unavailable");
+    expect(emitChanged).not.toHaveBeenCalled();
   });
 
   it("treats a URL-based registration for an old metadata URL as stale", async () => {

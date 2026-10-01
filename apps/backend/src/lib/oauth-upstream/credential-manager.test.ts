@@ -17,6 +17,12 @@ const { findCredential } = vi.hoisted(() => ({ findCredential: vi.fn() }));
 vi.mock("../../db/repositories/oauth-sessions.repo", () => ({
   oauthSessionsRepository: { findCredential },
 }));
+const { afterTerminalResult } = vi.hoisted(() => ({
+  afterTerminalResult: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock("../metamcp/tool-catalog/authorization-lifecycle", () => ({
+  catalogAuthorizationLifecycleFor: () => ({ afterTerminalResult }),
+}));
 
 function credential(
   overrides: Partial<OAuthCredentialSnapshot> = {},

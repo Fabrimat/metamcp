@@ -73,17 +73,20 @@ export class CredentialManager {
     const { params, deadlineAt, refreshWindowMs } = input;
     const oauthRequired =
       params.oauth_required === true ||
-      (params.oauth_required !== false && Boolean(params.oauth_credential_uuid));
+      (params.oauth_required !== false &&
+        Boolean(params.oauth_credential_uuid));
     if (params.type === "STDIO") return { params: { ...params } };
     if (!params.oauth_user_id) {
-      if (oauthRequired) throw new OAuthExecutionError("reauthorization_required");
+      if (oauthRequired)
+        throw new OAuthExecutionError("reauthorization_required");
       return { params: { ...params } };
     }
 
     const key = { mcp_server_uuid: params.uuid, user_id: params.oauth_user_id };
     let credential = await this.repository.findCredential(key);
     if (!credential) {
-      if (oauthRequired) throw new OAuthExecutionError("reauthorization_required");
+      if (oauthRequired)
+        throw new OAuthExecutionError("reauthorization_required");
       return { params: { ...params } };
     }
     this.requireAuthorized(credential);
@@ -120,6 +123,13 @@ export class CredentialManager {
         deadlineAt,
         reason: "proactive",
       });
+      if (refreshed.kind === "terminal") {
+        const { catalogAuthorizationLifecycleFor } =
+          await import("../metamcp/tool-catalog/authorization-lifecycle");
+        await catalogAuthorizationLifecycleFor(
+          coordinator as OAuthRefreshCoordinator,
+        ).afterTerminalResult(key, refreshed);
+      }
       switch (refreshed.kind) {
         case "refreshed":
         case "already_current":

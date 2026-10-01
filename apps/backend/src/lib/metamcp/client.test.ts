@@ -17,6 +17,15 @@ const { transportClose } = vi.hoisted(() => ({
 }));
 vi.mock("../oauth-upstream/credential-manager", () => ({
   credentialManager: { prepare },
+  getCanonicalAuthorization: vi.fn().mockResolvedValue({ state: "AUTHORIZED" }),
+}));
+vi.mock("./tool-catalog/authorization-lifecycle", () => ({
+  catalogAuthorizationLifecycleFor: (coordinator: {
+    markTerminal: unknown;
+  }) => ({
+    markTerminal: coordinator.markTerminal,
+    afterTerminalResult: vi.fn().mockResolvedValue(undefined),
+  }),
 }));
 beforeEach(() => {
   prepare

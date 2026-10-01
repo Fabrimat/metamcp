@@ -165,8 +165,9 @@ export class OAuthSessionsRepository {
 
   async commitAuthorizationGrant(
     input: AuthorizationGrantInput,
+    executor: OAuthDbExecutor = db,
   ): Promise<OAuthCredentialSnapshot | undefined> {
-    const [row] = await db
+    const [row] = await executor
       .update(oauthSessionsTable)
       .set({
         tokens: input.tokens,
@@ -252,17 +253,21 @@ export class OAuthSessionsRepository {
     mcpServerUuid: string,
     userId: string,
     clientInformation: OAuthClientInformation,
+    executor: OAuthDbExecutor = db,
   ): Promise<boolean> {
-    const existing = await this.findCredential({
-      mcp_server_uuid: mcpServerUuid,
-      user_id: userId,
-    });
+    const existing = await this.findCredential(
+      {
+        mcp_server_uuid: mcpServerUuid,
+        user_id: userId,
+      },
+      executor,
+    );
     if (
       existing &&
       isDeepStrictEqual(existing.client_information, clientInformation)
     )
       return true;
-    const [row] = await db
+    const [row] = await executor
       .insert(oauthSessionsTable)
       .values({
         mcp_server_uuid: mcpServerUuid,
@@ -448,14 +453,17 @@ export class OAuthSessionsRepository {
     return Boolean(updatedSession);
   }
 
-  async upsert(input: OAuthSessionUpdateInput): Promise<DatabaseOAuthSession> {
+  async upsert(
+    input: OAuthSessionUpdateInput,
+    executor: OAuthDbExecutor = db,
+  ): Promise<DatabaseOAuthSession> {
     // Single-statement atomic upsert. Concurrent callers for the same
     // mcp_server_uuid resolve via ON CONFLICT instead of racing a
     // SELECT-then-INSERT, which previously crashed the loser with a
     // unique-constraint violation. Only fields present on `input` are written
     // so a partial update (e.g. tokens only) does not clear unrelated columns
     // such as code_verifier.
-    const [row] = await db
+    const [row] = await executor
       .insert(oauthSessionsTable)
       .values({
         mcp_server_uuid: input.mcp_server_uuid,
@@ -480,6 +488,7 @@ export class OAuthSessionsRepository {
         set: {
           ...(input.client_information && {
             client_information: input.client_information,
+            auth_surface_revision: sql`CASE WHEN ${oauthSessionsTable.client_information} IS DISTINCT FROM ${JSON.stringify(input.client_information)}::jsonb THEN ${oauthSessionsTable.auth_surface_revision} + 1 ELSE ${oauthSessionsTable.auth_surface_revision} END`,
           }),
           ...(input.tokens && { tokens: input.tokens }),
           ...(input.code_verifier && { code_verifier: input.code_verifier }),

@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -21,12 +22,17 @@ import { z } from "zod";
 
 import logger from "@/utils/logger";
 
+import { db } from "../db";
 import {
   mcpServersRepository,
   oauthSessionsRepository,
 } from "../db/repositories";
+import { namespaceMappingsRepository } from "../db/repositories/namespace-mappings.repo";
 import type { OAuthCredentialSnapshot } from "../db/repositories/oauth-sessions.repo";
+import { ToolCatalogRepository } from "../db/repositories/tool-catalogs.repo";
 import { OAuthSessionsSerializer } from "../db/serializers";
+import { catalogAuthorizationLifecycleFor } from "../lib/metamcp/tool-catalog/authorization-lifecycle";
+import { toolCatalogEvents } from "../lib/metamcp/tool-catalog/events";
 import { resolveOAuthClientMetadataUrl } from "../lib/oauth-upstream/client-metadata-url";
 import {
   isQuarantinedOAuthClient,
@@ -113,11 +119,15 @@ export async function revokeCredentialWithCoordinator(
   initial: OAuthCredentialSnapshot,
   deadlineAt: number,
   coordinator: Pick<OAuthRefreshCoordinator, "markTerminal">,
+  lifecycle: Pick<
+    ReturnType<typeof catalogAuthorizationLifecycleFor>,
+    "markTerminal"
+  > = catalogAuthorizationLifecycleFor(coordinator),
 ): Promise<OAuthCredentialSnapshot> {
   let current = initial;
   for (let conflicts = 0; conflicts <= MAX_REVOKE_CAS_CONFLICTS; conflicts++) {
     if (Date.now() >= deadlineAt) throw new OAuthExecutionError("timeout");
-    const result: TerminalAuthorizationResult = await coordinator.markTerminal({
+    const result: TerminalAuthorizationResult = await lifecycle.markTerminal({
       key: {
         mcp_server_uuid: current.mcp_server_uuid,
         user_id: current.user_id,
@@ -274,20 +284,56 @@ export const oauthImplementations = {
         };
       }
 
-      await mcpServersRepository.markOAuthRequired(input.mcp_server_uuid);
-      const session = await oauthSessionsRepository.upsert({
-        mcp_server_uuid: input.mcp_server_uuid,
-        user_id: userId,
-        ...(input.client_information && {
-          client_information: input.client_information,
-        }),
-        ...(input.tokens && { tokens: input.tokens }),
-        ...(input.code_verifier && { code_verifier: input.code_verifier }),
-        // Legacy session-upsert callers still need the nonce persisted.
-        // A missing nonce now makes exchangeToken fail closed.
-        ...(input.expected_state && {
-          expected_state: input.expected_state,
-        }),
+      const { session, changed } = await db.transaction(async (tx) => {
+        const oauthRequiredChanged =
+          await mcpServersRepository.markOAuthRequired(
+            input.mcp_server_uuid,
+            tx,
+          );
+        const before = input.client_information
+          ? await oauthSessionsRepository.findByMcpServerAndUser(
+              input.mcp_server_uuid,
+              userId,
+              tx,
+            )
+          : undefined;
+        const session = await oauthSessionsRepository.upsert(
+          {
+            mcp_server_uuid: input.mcp_server_uuid,
+            user_id: userId,
+            ...(input.client_information && {
+              client_information: input.client_information,
+            }),
+            ...(input.tokens && { tokens: input.tokens }),
+            ...(input.code_verifier && { code_verifier: input.code_verifier }),
+            // Legacy session-upsert callers still need the nonce persisted.
+            // A missing nonce now makes exchangeToken fail closed.
+            ...(input.expected_state && {
+              expected_state: input.expected_state,
+            }),
+          },
+          tx,
+        );
+        const changed =
+          Boolean(oauthRequiredChanged) ||
+          Boolean(
+            input.client_information &&
+            (!isDeepStrictEqual(
+              before?.client_information,
+              input.client_information,
+            ) ||
+              before?.auth_surface_revision !== session.auth_surface_revision),
+          );
+        if (oauthRequiredChanged)
+          await new ToolCatalogRepository(tx).invalidateByServer(
+            input.mcp_server_uuid,
+          );
+        else if (changed)
+          await new ToolCatalogRepository(tx).invalidateByServerAndUser(
+            input.mcp_server_uuid,
+            userId,
+          );
+        return { session, changed };
       });
 
       if (!session) {
@@ -296,17 +342,25 @@ export const oauthImplementations = {
           error: "Failed to upsert OAuth session",
         };
       }
+      if (changed)
+        for (const namespaceUuid of new Set(
+          await namespaceMappingsRepository.findNamespacesByServerUuid(
+            input.mcp_server_uuid,
+          ),
+        ))
+          toolCatalogEvents.emitChanged(namespaceUuid);
 
       return {
         success: true as const,
         data: OAuthSessionsSerializer.serializeOAuthSession(session),
         message: "OAuth session upserted successfully",
       };
-    } catch (error) {
-      logger.error("Error upserting OAuth session:", error);
+    } catch {
+      // Database errors may contain bound OAuth client material.
+      logger.error("OAuth session upsert failed");
       return {
         success: false as const,
-        error: error instanceof Error ? error.message : "Internal server error",
+        error: "oauth_session_update_failed",
       };
     }
   },
@@ -511,13 +565,30 @@ export const oauthImplementations = {
     // to act on. See withExpiresAt's doc comment for why.
     tokens = withExpiresAt(tokens);
 
-    const committed = await oauthSessionsRepository.commitAuthorizationGrant({
-      credentialUuid: session.uuid,
-      observedGeneration: session.token_generation,
-      tokens,
-      authorizationEpoch: randomUUID(),
+    const committed = await db.transaction(async (tx) => {
+      const row = await oauthSessionsRepository.commitAuthorizationGrant(
+        {
+          credentialUuid: session.uuid,
+          observedGeneration: session.token_generation,
+          tokens,
+          authorizationEpoch: randomUUID(),
+        },
+        tx,
+      );
+      if (row)
+        await new ToolCatalogRepository(tx).invalidateByServerAndUser(
+          mcpServerUuid,
+          userId,
+        );
+      return row;
     });
     if (!committed) throw new Error("OAuth authorization grant was superseded");
+    for (const namespaceUuid of new Set(
+      await namespaceMappingsRepository.findNamespacesByServerUuid(
+        mcpServerUuid,
+      ),
+    ))
+      toolCatalogEvents.emitChanged(namespaceUuid);
 
     // Database errors fail closed. A false CAS means a newer authorize attempt
     // has superseded this claim; preserve that newer state.
@@ -583,6 +654,11 @@ export const oauthImplementations = {
       Date.now() + 10_000,
       coordinator,
     );
+    if (result.kind === "terminal")
+      await catalogAuthorizationLifecycleFor(coordinator).afterTerminalResult(
+        { mcp_server_uuid: input.mcp_server_uuid, user_id: userId },
+        result,
+      );
 
     switch (result.kind) {
       case "refreshed":

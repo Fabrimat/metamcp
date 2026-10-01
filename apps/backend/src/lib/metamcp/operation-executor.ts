@@ -14,6 +14,7 @@ import type { OAuthRefreshCoordinator } from "../oauth-upstream/refresh-coordina
 import type { ConnectedClient } from "./client";
 import type { McpServerPool } from "./mcp-server-pool";
 import { isRecoverableBackendError } from "./session-error";
+import { catalogAuthorizationLifecycleFor } from "./tool-catalog/authorization-lifecycle";
 
 export type McpOperationKind =
   | "initialize"
@@ -170,7 +171,9 @@ export async function executeWithOAuthRecovery<T>(input: {
             user_id: params.oauth_user_id,
           };
           if (refreshed) {
-            const result = await coordinator.markTerminal({
+            const result = await catalogAuthorizationLifecycleFor(
+              coordinator,
+            ).markTerminal({
               key,
               observedGeneration: generation,
               deadlineAt: context.deadlineAt,
@@ -187,6 +190,10 @@ export async function executeWithOAuthRecovery<T>(input: {
             deadlineAt: context.deadlineAt,
             reason: "unauthorized",
           });
+          if (result.kind === "terminal")
+            await catalogAuthorizationLifecycleFor(
+              coordinator,
+            ).afterTerminalResult(key, result);
           if (result.kind === "terminal" || result.kind === "temporary_failure")
             throw result.error;
           if (result.kind === "not_oauth") throw error;

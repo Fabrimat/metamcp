@@ -21,6 +21,14 @@ const { prepare } = vi.hoisted(() => ({ prepare: vi.fn() }));
 vi.mock("../oauth-upstream/credential-manager", () => ({
   credentialManager: { prepare },
 }));
+vi.mock("./tool-catalog/authorization-lifecycle", () => ({
+  catalogAuthorizationLifecycleFor: (coordinator: {
+    markTerminal: unknown;
+  }) => ({
+    markTerminal: coordinator.markTerminal,
+    afterTerminalResult: vi.fn().mockResolvedValue(undefined),
+  }),
+}));
 
 const makePool = () =>
   new (McpServerPool as unknown as new (

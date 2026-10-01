@@ -69,11 +69,24 @@ function handleDatabaseError(
 }
 
 export class McpServersRepository {
-  async markOAuthRequired(uuid: string): Promise<void> {
-    await db
+  async markOAuthRequired(
+    uuid: string,
+    executor: Pick<typeof db, "update"> = db,
+  ): Promise<boolean> {
+    const rows = await executor
       .update(mcpServersTable)
-      .set({ oauth_required: true })
-      .where(eq(mcpServersTable.uuid, uuid));
+      .set({
+        oauth_required: true,
+        config_revision: sql`${mcpServersTable.config_revision} + 1`,
+      })
+      .where(
+        and(
+          eq(mcpServersTable.uuid, uuid),
+          sql`${mcpServersTable.oauth_required} IS DISTINCT FROM TRUE`,
+        ),
+      )
+      .returning({ uuid: mcpServersTable.uuid });
+    return rows.length > 0;
   }
 
   async create(input: McpServerCreateInput): Promise<DatabaseMcpServer> {

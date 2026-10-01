@@ -23,7 +23,25 @@ vi.mock("../../lib/stdio-transport/process-managed-transport", () => ({
     start = stdioStart;
   },
 }));
-vi.mock("../../db/index", () => ({ db: {}, pool: { connect } }));
+vi.mock("../../db/index", () => ({
+  db: {
+    transaction: async (work: (tx: object) => Promise<unknown>) => work({}),
+  },
+  pool: { connect },
+}));
+vi.mock("../../db/repositories/namespace-mappings.repo", () => ({
+  namespaceMappingsRepository: {
+    findNamespacesByServerUuid: vi.fn().mockResolvedValue([]),
+  },
+}));
+vi.mock("../../db/repositories/tool-catalogs.repo", () => ({
+  ToolCatalogRepository: class {
+    invalidateByServerAndUser = vi.fn().mockResolvedValue(undefined);
+  },
+  toolCatalogsRepository: {
+    invalidateByServerAndUser: vi.fn().mockResolvedValue(undefined),
+  },
+}));
 vi.mock("../../db/repositories/oauth-sessions.repo", () => ({
   oauthSessionsRepository: sessions,
 }));

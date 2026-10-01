@@ -27,6 +27,7 @@ const { NamespaceMappingsRepository } =
   await import("../namespace-mappings.repo");
 const { NamespacesRepository } = await import("../namespaces.repo");
 const { ToolCatalogRepository } = await import("../tool-catalogs.repo");
+const { OAuthSessionsRepository } = await import("../oauth-sessions.repo");
 const serverUuid = "00000000-0000-4000-8000-000000000020";
 const namespaceUuid = "00000000-0000-4000-8000-000000000010";
 const serverRepo = new McpServersRepository();
@@ -35,6 +36,7 @@ const namespaceRepo = new NamespacesRepository();
 const catalogRepo = new ToolCatalogRepository(
   store as unknown as typeof import("../../index").db,
 );
+const oauthRepo = new OAuthSessionsRepository();
 
 beforeAll(async () => {
   await database.exec(`
@@ -42,6 +44,7 @@ beforeAll(async () => {
     CREATE TYPE mcp_server_error_status AS ENUM ('NONE','ERROR');
     CREATE TYPE mcp_server_status AS ENUM ('ACTIVE','INACTIVE');
     CREATE TYPE tool_catalog_state AS ENUM ('fresh','stale','expired','invalidated','missing');
+    CREATE TYPE oauth_authorization_state AS ENUM ('PENDING','AUTHORIZED','REAUTHORIZATION_REQUIRED','REVOKED');
     CREATE TABLE mcp_servers (
       uuid uuid PRIMARY KEY, name text NOT NULL, description text,
       type mcp_server_type NOT NULL DEFAULT 'STDIO', command text,
@@ -89,12 +92,25 @@ beforeAll(async () => {
       created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (namespace_uuid, mcp_server_uuid, principal_key)
     );
+    CREATE TABLE oauth_sessions (
+      uuid uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      mcp_server_uuid uuid NOT NULL, user_id text NOT NULL,
+      client_information jsonb NOT NULL DEFAULT '{}'::jsonb,
+      tokens jsonb, code_verifier text, expected_state text, discovery_state jsonb,
+      authorization_state oauth_authorization_state NOT NULL DEFAULT 'PENDING',
+      token_generation integer NOT NULL DEFAULT 0,
+      auth_surface_revision integer NOT NULL DEFAULT 0,
+      authorization_epoch uuid, provider_subject text, tokens_issued_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (mcp_server_uuid, user_id)
+    );
   `);
 }, 30_000);
 
 beforeEach(async () => {
   await database.exec(
-    `DELETE FROM tool_catalogs; DELETE FROM namespace_tool_mappings; DELETE FROM tools; DELETE FROM namespace_server_mappings; DELETE FROM namespaces; DELETE FROM mcp_servers;`,
+    `DELETE FROM oauth_sessions; DELETE FROM tool_catalogs; DELETE FROM namespace_tool_mappings; DELETE FROM tools; DELETE FROM namespace_server_mappings; DELETE FROM namespaces; DELETE FROM mcp_servers;`,
   );
   await database.exec(`
     INSERT INTO namespaces (uuid, name) VALUES ('${namespaceUuid}', 'personal');
@@ -114,6 +130,74 @@ beforeEach(async () => {
 afterAll(async () => database.close());
 
 describe("catalog mutation transactions", () => {
+  it("bumps auth surface only when client information changes", async () => {
+    const first = await oauthRepo.upsert({
+      mcp_server_uuid: serverUuid,
+      user_id: "user-a",
+      client_information: { client_id: "0" },
+    });
+    const same = await oauthRepo.upsert({
+      mcp_server_uuid: serverUuid,
+      user_id: "user-a",
+      client_information: { client_id: "0" },
+    });
+    const changed = await oauthRepo.upsert({
+      mcp_server_uuid: serverUuid,
+      user_id: "user-a",
+      client_information: { client_id: "1" },
+    });
+    expect(same.auth_surface_revision).toBe(first.auth_surface_revision);
+    expect(changed.auth_surface_revision).toBe(first.auth_surface_revision + 1);
+  });
+
+  it("changes OAuth-required status once and rolls it back with failed catalog invalidation", async () => {
+    await expect(
+      store.transaction(async (tx) => {
+        expect(
+          await serverRepo.markOAuthRequired(serverUuid, asNodeExecutor(tx)),
+        ).toBe(true);
+        await new ToolCatalogRepository(asNodeExecutor(tx)).invalidateByServer(
+          serverUuid,
+        );
+        throw new Error("catalog invalidation failed");
+      }),
+    ).rejects.toThrow("catalog invalidation failed");
+    expect(await serverRepo.findByUuid(serverUuid)).toMatchObject({
+      oauth_required: false,
+      config_revision: 0,
+    });
+    expect(
+      await catalogRepo.findByKey({
+        namespaceUuid,
+        mcpServerUuid: serverUuid,
+        principalKey: "static:owner",
+      }),
+    ).toMatchObject({ state: "fresh" });
+
+    await store.transaction(async (tx) => {
+      expect(
+        await serverRepo.markOAuthRequired(serverUuid, asNodeExecutor(tx)),
+      ).toBe(true);
+      await new ToolCatalogRepository(asNodeExecutor(tx)).invalidateByServer(
+        serverUuid,
+      );
+    });
+    expect(
+      await serverRepo.markOAuthRequired(serverUuid, asNodeExecutor(store)),
+    ).toBe(false);
+    expect(await serverRepo.findByUuid(serverUuid)).toMatchObject({
+      oauth_required: true,
+      config_revision: 1,
+    });
+    expect(
+      await catalogRepo.findByKey({
+        namespaceUuid,
+        mcpServerUuid: serverUuid,
+        principalKey: "static:owner",
+      }),
+    ).toMatchObject({ state: "invalidated" });
+  });
+
   it("rolls back the server revision and low-entropy secret if invalidation fails", async () => {
     await expect(
       store.transaction(async (tx) => {

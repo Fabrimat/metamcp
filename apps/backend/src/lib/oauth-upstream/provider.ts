@@ -20,6 +20,8 @@
 // Constructed fresh per `startAuthorization` tRPC call
 // (apps/backend/src/trpc/oauth.impl.ts). Exchange and refresh also pass this
 // provider to the SDK resource selector, while persisting tokens directly.
+import { isDeepStrictEqual } from "node:util";
+
 import {
   OAuthClientProvider,
   OAuthDiscoveryState,
@@ -32,9 +34,13 @@ import {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { checkResourceAllowed } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 
+import { db } from "../../db";
 import { oauthSessionsRepository } from "../../db/repositories";
+import { namespaceMappingsRepository } from "../../db/repositories/namespace-mappings.repo";
+import { ToolCatalogRepository } from "../../db/repositories/tool-catalogs.repo";
 import { resolveRedirectUri } from "../../trpc/pre-registered-oauth";
 import logger from "../../utils/logger";
+import { toolCatalogEvents } from "../metamcp/tool-catalog/events";
 import { resolveOAuthClientMetadataUrl } from "./client-metadata-url";
 import {
   isQuarantinedOAuthClient,
@@ -226,15 +232,51 @@ export class OAuthUpstreamClientProvider implements OAuthClientProvider {
       redirect_uris: [this.redirectUrl],
       ...(urlBased && { token_endpoint_auth_method: "none" }),
     };
-    const saved = await oauthSessionsRepository.saveDynamicClientInformation(
-      this.mcpServerUuid,
-      this.userId,
-      patched as unknown as OAuthClientInformation,
-    );
+    const { saved, changed } = await db.transaction(async (tx) => {
+      const before = await oauthSessionsRepository.findCredential(
+        {
+          mcp_server_uuid: this.mcpServerUuid,
+          user_id: this.userId,
+        },
+        tx,
+      );
+      const saved = await oauthSessionsRepository.saveDynamicClientInformation(
+        this.mcpServerUuid,
+        this.userId,
+        patched as unknown as OAuthClientInformation,
+        tx,
+      );
+      const after = saved
+        ? await oauthSessionsRepository.findCredential(
+            {
+              mcp_server_uuid: this.mcpServerUuid,
+              user_id: this.userId,
+            },
+            tx,
+          )
+        : undefined;
+      const changed =
+        saved &&
+        (!isDeepStrictEqual(before?.client_information, patched) ||
+          before?.auth_surface_revision !== after?.auth_surface_revision);
+      if (changed)
+        await new ToolCatalogRepository(tx).invalidateByServerAndUser(
+          this.mcpServerUuid,
+          this.userId,
+        );
+      return { saved, changed };
+    });
     if (!saved) {
       this.clientConfirmationRequired = true;
       throw new OAuthClientConfirmationRequiredError();
     }
+    if (changed)
+      for (const namespaceUuid of new Set(
+        await namespaceMappingsRepository.findNamespacesByServerUuid(
+          this.mcpServerUuid,
+        ),
+      ))
+        toolCatalogEvents.emitChanged(namespaceUuid);
     logger.info(
       `[oauth] ${urlBased ? "URL-based" : "DCR"} client saved — server=${this.mcpServerUuid} ` +
         `client_id_present=${Boolean(clientInformation.client_id)}`,
