@@ -9,6 +9,7 @@ import {
   namespaceToolMappingsTable,
   toolsTable,
 } from "../../../db/schema";
+import { isToolMappingActive } from "../tool-catalog/effective-surface";
 import { parseToolName } from "../tool-name-parser";
 import {
   CallToolMiddleware,
@@ -93,7 +94,7 @@ const toolStatusCache = new ToolStatusCache();
 /**
  * Get tool status from database with caching
  */
-async function getToolStatus(
+export async function getToolStatus(
   namespaceUuid: string,
   toolName: string,
   serverUuid: string,
@@ -201,7 +202,7 @@ async function filterActiveTools(
         );
 
         // If no mapping exists or tool is active, include it
-        if (status === null || status === "ACTIVE") {
+        if (isToolMappingActive(status)) {
           activeTools.push(tool);
         }
         // If status is "INACTIVE", tool is filtered out
@@ -240,7 +241,7 @@ async function isToolAllowed(
     );
 
     // If no mapping exists or tool is active, allow it
-    if (status === null || status === "ACTIVE") {
+    if (isToolMappingActive(status)) {
       return { allowed: true };
     }
 
