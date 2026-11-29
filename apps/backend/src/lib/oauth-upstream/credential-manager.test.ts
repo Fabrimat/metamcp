@@ -157,6 +157,30 @@ describe("canonical credential preparation", () => {
     h.repository.findCredential.mockResolvedValue(undefined);
     await expect(h.run()).resolves.toEqual({ params: h.params });
   });
+  it("passes a static server through an abandoned tokenless authorization", async () => {
+    const h = harness();
+    h.params.oauth_required = false;
+    h.params.bearerToken = "STATIC";
+    h.repository.findCredential.mockResolvedValue(
+      credential({
+        authorization_state: "PENDING",
+        tokens: null,
+        client_information: null,
+      }),
+    );
+    await expect(h.run()).resolves.toEqual({ params: h.params });
+    expect(h.refreshCoordinator.refresh).not.toHaveBeenCalled();
+  });
+  it("still rejects a tokenless authorization on a required OAuth server", async () => {
+    const h = harness();
+    h.params.oauth_required = true;
+    h.repository.findCredential.mockResolvedValue(
+      credential({ authorization_state: "PENDING", tokens: null }),
+    );
+    await expect(h.run()).rejects.toMatchObject({
+      failureCode: "reauthorization_required",
+    });
+  });
   it("rejects required OAuth without an OAuth user before transport setup", async () => {
     const h = harness();
     h.params.oauth_required = true;

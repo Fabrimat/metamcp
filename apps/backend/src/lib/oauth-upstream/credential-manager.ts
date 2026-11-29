@@ -89,6 +89,12 @@ export class CredentialManager {
         throw new OAuthExecutionError("reauthorization_required");
       return { params: { ...params } };
     }
+    // An authorization attempt that never produced a token (for example one
+    // that stopped at dynamic client registration) is not a credential. On a
+    // server not marked as requiring OAuth it must not shadow the server's
+    // static auth (bearer token / headers).
+    if (!oauthRequired && !credential.tokens?.access_token)
+      return { params: { ...params } };
     this.requireAuthorized(credential);
 
     // expires_at is MetaMCP's persisted epoch-millisecond field (withExpiresAt).

@@ -169,6 +169,13 @@
       "when": 1790859427085,
       "tag": "0023_oauth_required",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1795952050223,
+      "tag": "0024_clear_stale_oauth_required",
+      "breakpoints": true
     }
   ]
 }
